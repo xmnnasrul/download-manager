@@ -31,7 +31,6 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.core.content.ContextCompat
-import androidx.core.view.WindowCompat
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.down.app.browser.BrowserViewModel
 import com.down.app.data.SettingsStore
@@ -39,6 +38,7 @@ import com.down.app.ui.BrowserScreen
 import com.down.app.ui.DownloadsScreen
 import com.down.app.ui.DownTheme
 import com.down.app.ui.SettingsScreen
+import com.down.app.ui.SystemBars
 import com.down.app.ui.ThemeMode
 import com.down.app.ui.resolveDark
 
@@ -58,13 +58,7 @@ class MainActivity : ComponentActivity() {
             val themeMode by store.themeMode.collectAsState()
             val mode = ThemeMode.fromId(themeMode)
             val dark = mode.resolveDark()
-            LaunchedEffect(dark) {
-                WindowCompat.getInsetsController(window, window.decorView).apply {
-                    isAppearanceLightStatusBars = !dark
-                    isAppearanceLightNavigationBars = !dark
-                }
-                window.navigationBarColor = if (dark) 0xFF16131F.toInt() else 0xFFF6F2FC.toInt()
-            }
+            SystemBars(dark)
             DownTheme(themeMode = mode) {
                 DownRoot(pendingUrl)
             }

@@ -3,11 +3,8 @@ package com.down.app.browser
 import android.annotation.SuppressLint
 import android.app.Application
 import android.content.Context
+import android.content.Intent
 import android.graphics.Bitmap
-import android.media.MediaCodec
-import android.media.MediaExtractor
-import android.media.MediaFormat
-import android.media.MediaMuxer
 import android.net.Uri
 import android.os.Handler
 import android.os.Looper
@@ -20,23 +17,29 @@ import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
+import android.webkit.WebStorage
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import android.webkit.WebViewDatabase
+import android.widget.Toast
 import androidx.lifecycle.AndroidViewModel
 import androidx.webkit.WebViewCompat
 import androidx.webkit.WebViewFeature
 import com.down.app.core.RustCore
+import com.down.app.core.isIncognitoProcess
 import com.down.app.data.DownloadRepository
 import com.down.app.data.MediaItem
 import com.down.app.data.MediaKind
+import com.down.app.data.Mp4Muxer
 import com.down.app.data.SettingsStore
+import com.down.app.data.YoutubeExtractor
+import com.down.app.service.DownloadService
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import java.io.ByteArrayInputStream
 import java.io.File
 import java.io.RandomAccessFile
-import java.nio.ByteBuffer
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicInteger
@@ -95,9 +98,10 @@ class BrowserViewModel(app: Application) : AndroidViewModel(app) {
 
     private val context: Context = app.applicationContext
     private val store = SettingsStore.get(context)
-    private val repository = DownloadRepository.get(context)
+    private val repository: DownloadRepository by lazy { DownloadRepository.get(context) }
     private val main = Handler(Looper.getMainLooper())
     private val blobExecutor = Executors.newSingleThreadExecutor()
+    private val netExecutor = Executors.newSingleThreadExecutor()
 
     private val tabs = LinkedHashMap<Long, Tab>()
     private var nextTabId = 1L
@@ -105,6 +109,10 @@ class BrowserViewModel(app: Application) : AndroidViewModel(app) {
 
     private val blobs = ConcurrentHashMap<String, BlobCapture>()
     private val pendingBlobs = ConcurrentHashMap<String, String>()
+    private val youtubeExtracted = ConcurrentHashMap<Long, String>()
+
+    /** True kalau ViewModel ini jalan di proses incognito terpisah. */
+    val isolatedIncognito: Boolean = isIncognitoProcess()
 
     private val _ui = MutableStateFlow(BrowserUi())
     val ui: StateFlow<BrowserUi> = _ui.asStateFlow()
@@ -112,13 +120,13 @@ class BrowserViewModel(app: Application) : AndroidViewModel(app) {
     private var lastPublish = 0L
 
     init {
-        newTab(incognito = false, url = HOME_URL)
+        newTab(incognito = isolatedIncognito, url = HOME_URL)
     }
 
     // ---------- Tab management ----------
 
     fun newTab(incognito: Boolean = false, url: String? = null): Long {
-        val tab = Tab(nextTabId++, incognito)
+        val tab = Tab(nextTabId++, incognito || isolatedIncognito)
         tabs[tab.id] = tab
         activeId = tab.id
         val webView = createWebView(tab)
@@ -138,13 +146,14 @@ class BrowserViewModel(app: Application) : AndroidViewModel(app) {
         }
         tab.webView = null
         clearBlobsForTab(id)
+        youtubeExtracted.remove(id)
         if (tabs.isEmpty()) {
             newTab()
             return
         }
         if (activeId == id) activeId = tabs.keys.last()
         if (tab.incognito && tabs.values.none { it.incognito }) {
-            CookieManager.getInstance().removeSessionCookies(null)
+            wipeIncognitoData()
         }
         publish()
     }
@@ -158,9 +167,22 @@ class BrowserViewModel(app: Application) : AndroidViewModel(app) {
 
     fun webViewFor(id: Long): WebView? = tabs[id]?.webView
 
-    fun clearIncognitoData() {
-        CookieManager.getInstance().removeSessionCookies(null)
+    fun clearIncognitoData() = wipeIncognitoData()
+
+    /** Bersihkan semua jejak sesi incognito: cookie, storage, cache, form, auth. */
+    fun wipeIncognitoData() {
+        tabs.values.forEach { tab ->
+            tab.webView?.apply {
+                clearCache(true)
+                clearHistory()
+                clearFormData()
+            }
+        }
+        CookieManager.getInstance().removeAllCookies(null)
         CookieManager.getInstance().flush()
+        WebStorage.getInstance().deleteAllData()
+        WebViewDatabase.getInstance(context).clearFormData()
+        WebViewDatabase.getInstance(context).clearHttpAuthUsernamePassword()
     }
 
     // ---------- Navigation ----------
@@ -206,11 +228,46 @@ class BrowserViewModel(app: Application) : AndroidViewModel(app) {
             val captures = blobKeys(item.url).mapNotNull { blobs[it] }
             if (captures.isEmpty()) return
             blobExecutor.execute {
-                muxBlobCaptures(captures, item)
+                val file = muxBlobFile(captures) ?: return@execute
+                if (isolatedIncognito) {
+                    handOffLocalFile(file, item.title)
+                } else {
+                    repository.importLocalFile(
+                        file,
+                        "${item.title}_${System.currentTimeMillis()}",
+                        "video/mp4",
+                    )
+                }
             }
+        } else if (isolatedIncognito) {
+            handOffUrl(item)
         } else {
             repository.enqueue(item)
         }
+    }
+
+    /** Proses incognito nggak punya akses ke antrean proses utama: kirim lewat service. */
+    private fun handOffUrl(item: MediaItem) {
+        val intent = Intent(context, DownloadService::class.java).apply {
+            action = DownloadService.ACTION_ENQUEUE
+            putExtra(DownloadService.EXTRA_URL, item.url)
+            putExtra(DownloadService.EXTRA_PAGE_URL, item.pageUrl)
+            putExtra(DownloadService.EXTRA_TITLE, item.title)
+            putExtra(DownloadService.EXTRA_KIND, item.kind.name)
+        }
+        runCatching { context.startForegroundService(intent) }
+        main.post { Toast.makeText(context, "Masuk antrean unduhan", Toast.LENGTH_SHORT).show() }
+    }
+
+    private fun handOffLocalFile(file: File, title: String) {
+        val intent = Intent(context, DownloadService::class.java).apply {
+            action = DownloadService.ACTION_ENQUEUE_LOCAL
+            putExtra(DownloadService.EXTRA_PATH, file.absolutePath)
+            putExtra(DownloadService.EXTRA_TITLE, title)
+            putExtra(DownloadService.EXTRA_MIME, "video/mp4")
+        }
+        runCatching { context.startForegroundService(intent) }
+        main.post { Toast.makeText(context, "Video disimpan ke antrean", Toast.LENGTH_SHORT).show() }
     }
 
     // ---------- WebView setup ----------
@@ -282,6 +339,7 @@ class BrowserViewModel(app: Application) : AndroidViewModel(app) {
                 tab.title = view.title ?: tab.title
                 if (!tab.incognito && url != null) store.addHistory(url, view.title ?: url)
                 injectAfterLoad(tab, view, url ?: tab.url)
+                maybeExtractYoutube(tab, url ?: tab.url)
                 publish()
             }
         }
@@ -603,73 +661,15 @@ class BrowserViewModel(app: Application) : AndroidViewModel(app) {
     // ---------- Helpers ----------
 
     /** Gabungkan track video/audio hasil tangkapan MSE jadi satu MP4 yang bisa diputar. */
-    private fun muxBlobCaptures(captures: List<BlobCapture>, item: MediaItem) {
+    private fun muxBlobFile(captures: List<BlobCapture>): File? {
         val dest = File(blobDir(), "blob_final_${System.currentTimeMillis()}.mp4")
-        val ok = runCatching { muxTracks(captures.map { it.file }, dest) }.getOrDefault(false)
+        val ok = runCatching { Mp4Muxer.mux(captures.map { it.file }, dest) }.getOrDefault(false)
         if (!ok || !dest.exists() || dest.length() == 0L) {
             dest.delete()
             val source = captures.firstOrNull { it.track == "video" } ?: captures.first()
             runCatching { source.file.copyTo(dest, overwrite = true) }
         }
-        if (dest.exists() && dest.length() > 0) {
-            repository.importLocalFile(dest, "${item.title}_${System.currentTimeMillis()}", "video/mp4")
-        }
-    }
-
-    private fun muxTracks(files: List<File>, dest: File): Boolean {
-        val muxer = MediaMuxer(dest.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
-        val sources = mutableListOf<Pair<MediaExtractor, Int>>()
-        var started = false
-        try {
-            for (file in files) {
-                val extractor = MediaExtractor()
-                if (runCatching { extractor.setDataSource(file.absolutePath) }.isFailure) {
-                    extractor.release()
-                    continue
-                }
-                var used = false
-                for (i in 0 until extractor.trackCount) {
-                    val format = extractor.getTrackFormat(i)
-                    val mime = format.getString(MediaFormat.KEY_MIME) ?: continue
-                    if (!mime.startsWith("video/") && !mime.startsWith("audio/")) continue
-                    extractor.selectTrack(i)
-                    val muxTrack = runCatching { muxer.addTrack(format) }.getOrNull() ?: continue
-                    sources += extractor to muxTrack
-                    used = true
-                }
-                if (!used) extractor.release()
-            }
-            if (sources.isEmpty()) return false
-            muxer.start()
-            started = true
-            val buffer = ByteBuffer.allocateDirect(4 * 1024 * 1024)
-            val info = MediaCodec.BufferInfo()
-            var written = 0L
-            for ((extractor, muxTrack) in sources) {
-                buffer.clear()
-                while (true) {
-                    val size = extractor.readSampleData(buffer, 0)
-                    if (size < 0) break
-                    info.offset = 0
-                    info.size = size
-                    info.presentationTimeUs = extractor.sampleTime
-                    info.flags = if (extractor.sampleFlags and MediaExtractor.SAMPLE_FLAG_SYNC != 0) {
-                        MediaCodec.BUFFER_FLAG_KEY_FRAME
-                    } else {
-                        0
-                    }
-                    muxer.writeSampleData(muxTrack, buffer, info)
-                    written += size
-                    buffer.clear()
-                    if (!extractor.advance()) break
-                }
-            }
-            return written > 0
-        } finally {
-            if (started) runCatching { muxer.stop() }
-            runCatching { muxer.release() }
-            sources.forEach { (extractor, _) -> runCatching { extractor.release() } }
-        }
+        return dest.takeIf { it.exists() && it.length() > 0 }
     }
 
     private fun blobDir(): File = File(context.cacheDir, "blobs").apply { mkdirs() }
@@ -694,6 +694,27 @@ class BrowserViewModel(app: Application) : AndroidViewModel(app) {
     private fun jsEscape(value: String): String =
         value.replace("\\", "\\\\").replace("'", "\\'").replace("\n", "\\n")
 
+    private fun maybeExtractYoutube(tab: Tab, url: String) {
+        val videoId = YoutubeExtractor.videoId(url) ?: return
+        netExecutor.execute {
+            runCatching {
+                if (youtubeExtracted[tab.id] == videoId) return@execute
+                val items = YoutubeExtractor.extract(videoId)
+                if (items.isEmpty()) return@execute
+                youtubeExtracted[tab.id] = videoId
+                val page = "https://www.youtube.com/watch?v=$videoId"
+                synchronized(tab.media) {
+                    // Ganti hasil ekstraksi lama biar nggak numpuk tiap halaman reload.
+                    tab.media.entries.removeAll {
+                        it.value.pageUrl == page && it.value.title.startsWith("YouTube ")
+                    }
+                    items.forEach { tab.media[it.url] = it }
+                }
+                publishThrottled()
+            }
+        }
+    }
+
     private fun fileNameFromUrl(url: String): String {
         val seg = Uri.parse(url).lastPathSegment ?: return url.take(40)
         return Uri.decode(seg).substringBefore('?').ifBlank { "media" }
@@ -709,6 +730,7 @@ class BrowserViewModel(app: Application) : AndroidViewModel(app) {
         }
         tabs.clear()
         blobExecutor.shutdown()
+        netExecutor.shutdown()
         super.onCleared()
     }
 

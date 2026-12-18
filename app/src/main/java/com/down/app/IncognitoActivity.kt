@@ -1,0 +1,69 @@
+package com.down.app
+
+import android.os.Bundle
+import android.webkit.WebView
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.setContent
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.padding
+import androidx.compose.material3.Scaffold
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
+import androidx.compose.ui.Modifier
+import androidx.lifecycle.viewmodel.compose.viewModel
+import com.down.app.browser.BrowserViewModel
+import com.down.app.data.SettingsStore
+import com.down.app.ui.BrowserScreen
+import com.down.app.ui.DownTheme
+import com.down.app.ui.SystemBars
+import com.down.app.ui.ThemeMode
+import com.down.app.ui.resolveDark
+
+/**
+ * Browser incognito yang jalan di proses terpisah. WebView di proses ini pakai
+ * direktori data sendiri, jadi cookie, cache, dan storage-nya tidak bercampur
+ * dengan sesi normal.
+ */
+class IncognitoActivity : ComponentActivity() {
+
+    private var browserViewModel: BrowserViewModel? = null
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        synchronized(SUFFIX_LOCK) {
+            if (!suffixSet) {
+                WebView.setDataDirectorySuffix("incognito")
+                suffixSet = true
+            }
+        }
+        setContent {
+            val store = remember { SettingsStore.get(this) }
+            val themeMode by store.themeMode.collectAsState()
+            val mode = ThemeMode.fromId(themeMode)
+            val dark = mode.resolveDark()
+            SystemBars(dark)
+            DownTheme(themeMode = mode) {
+                val vm: BrowserViewModel = viewModel()
+                browserViewModel = vm
+                Scaffold { padding ->
+                    Box(Modifier.fillMaxSize().padding(padding)) {
+                        BrowserScreen(vm)
+                    }
+                }
+            }
+        }
+    }
+
+    override fun onDestroy() {
+        browserViewModel?.wipeIncognitoData()
+        browserViewModel = null
+        super.onDestroy()
+    }
+
+    private companion object {
+        val SUFFIX_LOCK = Any()
+        var suffixSet = false
+    }
+}

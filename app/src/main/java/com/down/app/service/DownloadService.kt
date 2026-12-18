@@ -16,17 +16,52 @@ import com.down.app.MainActivity
 import com.down.app.R
 import com.down.app.data.DownloadRepository
 import com.down.app.data.DownloadStatus
+import com.down.app.data.MediaItem
+import com.down.app.data.MediaKind
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
+import java.io.File
 
 class DownloadService : Service() {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
 
     override fun onBind(intent: Intent?): IBinder? = null
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        when (intent?.action) {
+            ACTION_ENQUEUE -> {
+                val url = intent.getStringExtra(EXTRA_URL)
+                if (!url.isNullOrBlank()) {
+                    val kind = runCatching {
+                        MediaKind.valueOf(intent.getStringExtra(EXTRA_KIND) ?: "")
+                    }.getOrDefault(MediaKind.VIDEO)
+                    DownloadRepository.get(this).enqueue(
+                        MediaItem(
+                            url = url,
+                            pageUrl = intent.getStringExtra(EXTRA_PAGE_URL) ?: "",
+                            kind = kind,
+                            title = intent.getStringExtra(EXTRA_TITLE) ?: "",
+                        ),
+                    )
+                }
+            }
+            ACTION_ENQUEUE_LOCAL -> {
+                val path = intent.getStringExtra(EXTRA_PATH)
+                if (!path.isNullOrBlank()) {
+                    DownloadRepository.get(this).importLocalFile(
+                        File(path),
+                        intent.getStringExtra(EXTRA_TITLE) ?: "media",
+                        intent.getStringExtra(EXTRA_MIME) ?: "video/mp4",
+                    )
+                }
+            }
+        }
+        return START_NOT_STICKY
+    }
 
     override fun onCreate() {
         super.onCreate()
@@ -116,5 +151,14 @@ class DownloadService : Service() {
     companion object {
         private const val CHANNEL_ID = "downloads"
         private const val NOTIF_ID = 1001
+
+        const val ACTION_ENQUEUE = "com.down.app.action.ENQUEUE"
+        const val ACTION_ENQUEUE_LOCAL = "com.down.app.action.ENQUEUE_LOCAL"
+        const val EXTRA_URL = "url"
+        const val EXTRA_PAGE_URL = "page_url"
+        const val EXTRA_TITLE = "title"
+        const val EXTRA_KIND = "kind"
+        const val EXTRA_PATH = "path"
+        const val EXTRA_MIME = "mime"
     }
 }

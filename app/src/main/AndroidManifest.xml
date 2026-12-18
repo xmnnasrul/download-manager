@@ -39,6 +39,16 @@
             </intent-filter>
         </activity>
 
+        <activity
+            android:name=".IncognitoActivity"
+            android:autoRemoveFromRecents="true"
+            android:configChanges="orientation|screenSize|keyboardHidden|uiMode"
+            android:excludeFromRecents="true"
+            android:exported="false"
+            android:process=":incognito"
+            android:theme="@style/Theme.Down"
+            android:windowSoftInputMode="adjustResize" />
+
         <service
             android:name=".service.DownloadService"
             android:exported="false"

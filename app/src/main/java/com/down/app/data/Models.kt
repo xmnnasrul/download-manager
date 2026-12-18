@@ -30,6 +30,7 @@ data class DownloadItem(
     val filePath: String? = null,
     val error: String? = null,
     val isHls: Boolean = false,
+    val isDash: Boolean = false,
     val waitingForWifi: Boolean = false,
 )
 

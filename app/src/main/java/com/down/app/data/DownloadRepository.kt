@@ -3,10 +3,6 @@ package com.down.app.data
 import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
-import android.media.MediaCodec
-import android.media.MediaExtractor
-import android.media.MediaFormat
-import android.media.MediaMuxer
 import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
@@ -35,7 +31,6 @@ import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import androidx.core.content.ContextCompat
 import java.io.File
-import java.nio.ByteBuffer
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicLong
 
@@ -80,9 +75,10 @@ class DownloadRepository private constructor(private val context: Context) {
 
     fun enqueue(media: MediaItem): Long {
         val id = nextId.incrementAndGet()
-        val title = media.title.ifBlank { fileNameFromUrl(media.url) }
-        val isHls = media.kind == MediaKind.STREAM || media.url.contains(".m3u8", true)
         val isDash = media.url.contains(".mpd", true)
+        val rawTitle = media.title.ifBlank { fileNameFromUrl(media.url) }
+        val title = if (isDash) rawTitle.removeSuffix(".mpd").ifBlank { rawTitle } else rawTitle
+        val isHls = !isDash && (media.kind == MediaKind.STREAM || media.url.contains(".m3u8", true))
         val item = DownloadItem(
             id = id,
             url = media.url,
@@ -90,14 +86,12 @@ class DownloadRepository private constructor(private val context: Context) {
             title = title,
             kind = media.kind,
             isHls = isHls,
-            status = if (isDash) DownloadStatus.FAILED else DownloadStatus.QUEUED,
-            error = if (isDash) "DASH (.mpd) belum didukung. Coba varian HLS kalau ada." else null,
+            isDash = isDash,
+            status = DownloadStatus.QUEUED,
         )
         _items.update { it + item }
-        if (!isDash) {
-            jobs[id] = scope.launch { process(id) }
-            ensureService()
-        }
+        jobs[id] = scope.launch { process(id) }
+        ensureService()
         return id
     }
 
@@ -138,7 +132,11 @@ class DownloadRepository private constructor(private val context: Context) {
             }
             update(id) { it.copy(status = DownloadStatus.RUNNING, error = null, speed = 0, waitingForWifi = false) }
             try {
-                if (item.isHls) downloadHls(id) else downloadDirect(id)
+                when {
+                    item.isDash -> downloadDash(id)
+                    item.isHls -> downloadHls(id)
+                    else -> downloadDirect(id)
+                }
             } catch (ce: CancellationException) {
                 if (find(id) != null) {
                     update(id) { it.copy(status = DownloadStatus.PAUSED, speed = 0) }
@@ -229,6 +227,143 @@ class DownloadRepository private constructor(private val context: Context) {
         }
     }
 
+    private suspend fun downloadDash(id: Long) {
+        val item = find(id) ?: return
+        val referer = if (item.pageUrl.startsWith("http")) item.pageUrl else ""
+        val manifestFile = File(tempDir(), "$id.manifest.mpd")
+        manifestFile.delete()
+        if (!fetchUrl(item.url, manifestFile, referer)) {
+            fail(id, "Manifest DASH nggak kebaca: ${RustCore.nativeLastError()}")
+            return
+        }
+        val manifest = runCatching {
+            parseDashManifest(manifestFile.readText(), item.url)
+        }.getOrElse {
+            manifestFile.delete()
+            fail(id, "Manifest DASH tidak valid")
+            return
+        }
+        manifestFile.delete()
+
+        val video = manifest.video
+        val audio = manifest.audio
+        if (video == null && audio == null) {
+            fail(
+                id,
+                if (manifest.drmBlocked) "Video ini pakai DRM, nggak bisa diunduh"
+                else "Nggak ada track video/audio yang bisa diunduh",
+            )
+            return
+        }
+
+        // File tunggal (SegmentBase): unduh apa adanya.
+        if (video?.singleFile == true && audio == null) {
+            val temp = tempFile(id)
+            if (!fetchUrl(video.segmentUrls.first(), temp, referer)) {
+                fail(id, "Gagal ngunduh file DASH")
+                return
+            }
+            complete(id, temp, "mp4")
+            return
+        }
+
+        val dir = File(tempDir(), "${id}_dash").apply { mkdirs() }
+        val tracks = listOfNotNull(video, audio)
+        val segmentCount = tracks.sumOf {
+            (if (it.initUrl != null) 1 else 0) + it.segmentUrls.size
+        }
+        update(id) { it.copy(segmentsTotal = segmentCount.toLong(), total = -1) }
+
+        var done = 0L
+        var bytes = 0L
+        for (track in tracks) {
+            val prefix = if (track.kind == DashKind.VIDEO) "v" else "a"
+            val parts = mutableListOf<File>()
+            if (track.initUrl != null) {
+                val file = File(dir, "$prefix-init.m4s")
+                if (!fetchSegment(track.initUrl, file, referer)) {
+                    fail(id, "Segmen init DASH gagal diunduh")
+                    return
+                }
+                parts += file
+                done++
+                bytes += file.length()
+                update(id) { it.copy(segmentsDone = done, progress = bytes) }
+            }
+            track.segmentUrls.forEachIndexed { index, url ->
+                val file = File(dir, "$prefix-${"%05d".format(index)}.m4s")
+                if (!fetchSegment(url, file, referer)) {
+                    fail(id, "Segmen DASH gagal diunduh")
+                    return
+                }
+                parts += file
+                done++
+                bytes += file.length()
+                update(id) { it.copy(segmentsDone = done, progress = bytes) }
+            }
+            val merged = File(dir, "$prefix-merged.mp4")
+            if (!Mp4Muxer.concat(parts, merged)) {
+                fail(id, "Gagal menggabungkan segmen DASH")
+                return
+            }
+        }
+
+        val inputs = listOfNotNull(
+            File(dir, "v-merged.mp4").takeIf { it.exists() && it.length() > 0 },
+            File(dir, "a-merged.mp4").takeIf { it.exists() && it.length() > 0 },
+        )
+        val finalFile = File(dir, "final.mp4")
+        val ok = inputs.isNotEmpty() && Mp4Muxer.mux(inputs, finalFile)
+        if (!ok) {
+            fail(id, "Gagal menggabungkan track video dan audio DASH")
+            return
+        }
+        if (find(id)?.status == DownloadStatus.RUNNING) {
+            complete(id, finalFile, "mp4")
+        }
+        dir.deleteRecursively()
+    }
+
+    /** Unduh satu URL ke file, blocking di thread IO. */
+    private fun fetchUrl(url: String, dest: File, referer: String): Boolean {
+        val handle = RustCore.nativeDownloadCreate(url, dest.absolutePath, USER_AGENT, referer)
+        if (handle < 0) return false
+        try {
+            while (true) {
+                val n = RustCore.nativeDownloadNext(handle, 256L * 1024)
+                if (n < 0) return false
+                if (n == 0L) break
+            }
+        } finally {
+            RustCore.nativeDownloadClose(handle)
+        }
+        return dest.exists() && dest.length() > 0
+    }
+
+    /** Unduh segmen dengan resume: file sementara `.part` dilanjutkan, lalu di-rename. */
+    private suspend fun fetchSegment(url: String, dest: File, referer: String): Boolean {
+        if (dest.exists() && dest.length() > 0) return true
+        val part = File(dest.path + ".part")
+        val handle = RustCore.nativeDownloadCreate(url, part.absolutePath, USER_AGENT, referer)
+        if (handle < 0) return false
+        try {
+            while (true) {
+                currentCoroutineContext().ensureActive()
+                val n = RustCore.nativeDownloadNext(handle, 256L * 1024)
+                if (n < 0) return false
+                if (n == 0L) break
+            }
+        } finally {
+            RustCore.nativeDownloadClose(handle)
+        }
+        val renamed = part.renameTo(dest)
+        if (renamed) {
+            File(part.path + ".progress").delete()
+            File(part.path + ".parts").delete()
+        }
+        return renamed
+    }
+
     private fun complete(id: Long, temp: File, extOverride: String?) {
         val item = find(id) ?: return
         if (item.status != DownloadStatus.RUNNING) return
@@ -237,7 +372,7 @@ class DownloadRepository private constructor(private val context: Context) {
         // MPEG-TS di-remux ke MP4 biar bisa diputar di gallery/player bawaan.
         if (ext == "ts") {
             val mp4 = File(temp.parentFile, "${temp.nameWithoutExtension}_remux.mp4")
-            if (remuxTsToMp4(temp, mp4)) {
+            if (Mp4Muxer.mux(listOf(temp), mp4)) {
                 temp.delete()
                 file = mp4
                 ext = "mp4"
@@ -262,58 +397,6 @@ class DownloadRepository private constructor(private val context: Context) {
                 total = if (it.total > 0) it.total else size,
                 speed = 0,
             )
-        }
-    }
-
-    /** Remux MPEG-TS (H.264/AAC) jadi MP4 pakai API media bawaan Android. */
-    private fun remuxTsToMp4(src: File, dst: File): Boolean {
-        var extractor: MediaExtractor? = null
-        var muxer: MediaMuxer? = null
-        return try {
-            extractor = MediaExtractor().apply { setDataSource(src.absolutePath) }
-            muxer = MediaMuxer(dst.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
-            val trackMap = HashMap<Int, Int>()
-            for (i in 0 until extractor.trackCount) {
-                val format = extractor.getTrackFormat(i)
-                val mime = format.getString(MediaFormat.KEY_MIME) ?: continue
-                if (!mime.startsWith("video/") && !mime.startsWith("audio/")) continue
-                val outTrack = runCatching { muxer.addTrack(format) }.getOrNull() ?: continue
-                trackMap[i] = outTrack
-                extractor.selectTrack(i)
-            }
-            if (trackMap.isEmpty()) return false
-            val buffer = ByteBuffer.allocateDirect(2 * 1024 * 1024)
-            val info = MediaCodec.BufferInfo()
-            muxer.start()
-            var wrote = false
-            while (true) {
-                val size = extractor.readSampleData(buffer, 0)
-                if (size < 0) break
-                val outTrack = trackMap[extractor.sampleTrackIndex]
-                if (outTrack != null) {
-                    info.offset = 0
-                    info.size = size
-                    info.presentationTimeUs = extractor.sampleTime
-                    info.flags =
-                        if (extractor.sampleFlags and MediaExtractor.SAMPLE_FLAG_SYNC != 0) {
-                            MediaCodec.BUFFER_FLAG_KEY_FRAME
-                        } else 0
-                    muxer.writeSampleData(outTrack, buffer, info)
-                    wrote = true
-                }
-                extractor.advance()
-            }
-            muxer.stop()
-            muxer.release()
-            muxer = null
-            extractor.release()
-            extractor = null
-            wrote && dst.length() > 0
-        } catch (_: Throwable) {
-            runCatching { muxer?.release() }
-            runCatching { extractor?.release() }
-            dst.delete()
-            false
         }
     }
 
@@ -382,6 +465,7 @@ class DownloadRepository private constructor(private val context: Context) {
             temp.delete()
             File("${temp.path}.progress").delete()
             File("${temp.path}.parts").delete()
+            File(tempDir(), "${id}_dash").deleteRecursively()
         }
     }
 

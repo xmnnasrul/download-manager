@@ -1,5 +1,7 @@
 package com.down.app.ui
 
+import android.content.Context
+import android.content.Intent
 import android.view.ViewGroup
 import android.webkit.WebView
 import androidx.activity.compose.BackHandler
@@ -104,6 +106,7 @@ import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.hls.HlsMediaSource
 import androidx.media3.ui.PlayerView
 import coil.compose.AsyncImage
+import com.down.app.IncognitoActivity
 import com.down.app.browser.BrowserViewModel
 import com.down.app.data.Bookmark
 import com.down.app.data.HistoryEntry
@@ -245,7 +248,7 @@ fun BrowserScreen(viewModel: BrowserViewModel) {
                     DropdownMenuItem(
                         text = { Text("Tab incognito") },
                         leadingIcon = { Icon(Icons.Rounded.VisibilityOff, contentDescription = null) },
-                        onClick = { showMenu = false; viewModel.newTab(true) },
+                        onClick = { showMenu = false; openIncognito(context, viewModel) },
                     )
                     DropdownMenuItem(
                         text = { Text("Riwayat") },
@@ -266,10 +269,12 @@ fun BrowserScreen(viewModel: BrowserViewModel) {
                         },
                         onClick = { showMenu = false; viewModel.toggleAdblockForActiveSite() },
                     )
-                    DropdownMenuItem(
-                        text = { Text("Bersihkan data incognito") },
-                        onClick = { showMenu = false; viewModel.clearIncognitoData() },
-                    )
+                    if (viewModel.isolatedIncognito) {
+                        DropdownMenuItem(
+                            text = { Text("Bersihkan data incognito") },
+                            onClick = { showMenu = false; viewModel.clearIncognitoData() },
+                        )
+                    }
                 }
             }
         }
@@ -341,7 +346,7 @@ fun BrowserScreen(viewModel: BrowserViewModel) {
                         Text("Tab baru")
                     }
                     FilledTonalButton(
-                        onClick = { showTabs = false; viewModel.newTab(true) },
+                        onClick = { showTabs = false; openIncognito(context, viewModel) },
                         modifier = Modifier.weight(1f),
                     ) {
                         Icon(
@@ -609,7 +614,7 @@ private fun MediaRow(
             )
             val label = when (item.kind) {
                 MediaKind.VIDEO -> "Video"
-                MediaKind.STREAM -> "Streaming (HLS)"
+                MediaKind.STREAM -> if (item.url.contains(".mpd", true)) "Streaming (DASH)" else "Streaming (HLS)"
                 MediaKind.AUDIO -> "Audio"
                 MediaKind.IMAGE -> "Gambar"
                 MediaKind.BLOB -> "Stream (blob)"
@@ -789,7 +794,7 @@ private fun MediaPreviewDialog(
                         Text(
                             when (item.kind) {
                                 MediaKind.VIDEO -> "Video"
-                                MediaKind.STREAM -> "Streaming (HLS)"
+                                MediaKind.STREAM -> if (item.url.contains(".mpd", true)) "Streaming (DASH)" else "Streaming (HLS)"
                                 MediaKind.AUDIO -> "Audio"
                                 MediaKind.IMAGE -> "Gambar"
                                 MediaKind.BLOB -> "Stream (blob)"
@@ -844,6 +849,14 @@ private fun MediaPreviewDialog(
                 }
             }
         }
+    }
+}
+
+private fun openIncognito(context: Context, viewModel: BrowserViewModel) {
+    if (viewModel.isolatedIncognito) {
+        viewModel.newTab(true)
+    } else {
+        context.startActivity(Intent(context, IncognitoActivity::class.java))
     }
 }
 

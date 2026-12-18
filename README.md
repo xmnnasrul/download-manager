@@ -7,11 +7,13 @@ Buka situs kayak browser biasa, dan kalau ada video yang nggak punya tombol down
 ## Fitur
 
 - **Browser**: banyak tab, tab incognito, riwayat, bookmark.
+- **Incognito terisolasi**: tab incognito jalan di proses terpisah dengan direktori data WebView sendiri - cookie, cache, dan storage-nya terpisah dari sesi normal, dan dibersihkan saat ditutup.
 - **Tampilan**: mode terang, gelap, atau ikut sistem - bisa diganti kapan aja dari Setelan.
 - **Adblock**: filter EasyList + EasyPrivacy + ABPindo, bisa update sendiri, whitelist per situs, element hiding. Semua matching jalan di Rust (`adblock-rust`).
-- **Sniffing media**: video langsung (mp4/webm), HLS (m3u8), gambar, audio, plus tangkapan `blob:`/MSE lewat hook JavaScript.
+- **Sniffing media**: video langsung (mp4/webm), HLS (m3u8), DASH (mpd), gambar, audio, plus tangkapan `blob:`/MSE lewat hook JavaScript.
+- **Extractor YouTube**: halaman watch YouTube diisi otomatis ke daftar media selama YouTube mengirim URL format langsung.
 - **Download manager**: antrean, pause/resume, background service + notifikasi, progres per segmen.
-- **HLS downloader di Rust**: segmen diunduh berurutan, dukung AES-128 (bukan DRM), hasil digabung jadi `.ts` atau `.mp4`.
+- **HLS & DASH downloader**: segmen diunduh berurutan dengan resume, HLS dukung AES-128 (bukan DRM). DASH memilih video/audio terbaik lalu di-mux jadi MP4. Hasil HLS digabung jadi `.ts`/`.mp4`.
 - **Simpan ke folder Download/Down** via MediaStore (Android 10+) atau path langsung (Android 9).
 
 ## Arsitektur
@@ -66,10 +68,15 @@ kalau tidak, jatuh ke debug key.
 - Tangkapan `blob:`/MSE tergantung caranya situs memutar video. Untuk beberapa situs
   hasilnya lebih bagus daripada yang lain, dan hook JS baru terpasang setelah
   halaman selesai dimuat.
-- DASH (`.mpd`) belum didukung, baru HLS.
-- Incognito di WebView itu terbatas: tidak menyimpan riwayat, pakai cache no-store,
-  dan cookie sesi dibersihkan saat tab incognito terakhir ditutup. Isolasinya
-  tidak sekuat browser incognito beneran.
+- DASH (`.mpd`) didukung untuk manifest SegmentTemplate/SegmentList/SegmentBase
+  yang umum. DRM (Widevine dkk.) ditolak.
+- Extractor YouTube bergantung pada apa yang dikirim YouTube ke client publik:
+  format dengan URL terenkripsi atau butuh attestation dilewati, jadi tidak semua
+  video/format muncul. Tidak ada bypass mekanisme tersebut.
+- Incognito jalan di proses terpisah dengan data directory WebView sendiri, jadi
+  cookie/cache/storage terpisah dari sesi normal. Yang belum: isolasi network stack
+  atau profil per-tab di dalam proses incognito itu sendiri (semua tab incognito
+  berbagi satu profil), dan datanya baru dibersihkan saat activity ditutup.
 - Output HLS di-remux otomatis ke `.mp4` (MediaExtractor + MediaMuxer bawaan Android).
   Kalau remux gagal (codec aneh/HEVC di HP lama), file tetap disimpan sebagai `.ts`
   yang bisa diputar pakai VLC.

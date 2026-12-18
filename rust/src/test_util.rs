@@ -4,9 +4,19 @@ use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::sync::Arc;
 use std::thread;
+use std::time::Duration;
 
 /// Jalankan server di 127.0.0.1 dengan port acak. Return alamat host:port.
 pub fn serve(routes: Vec<(String, Vec<u8>)>) -> String {
+    serve_with_delay(routes, 0)
+}
+
+/// Server yang mengirim body pelan-pelan, buat menguji pause/resume.
+pub fn serve_slow(routes: Vec<(String, Vec<u8>)>, chunk_delay_ms: u64) -> String {
+    serve_with_delay(routes, chunk_delay_ms)
+}
+
+fn serve_with_delay(routes: Vec<(String, Vec<u8>)>, chunk_delay_ms: u64) -> String {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind test server");
     let addr = format!("127.0.0.1:{}", listener.local_addr().unwrap().port());
     let routes = Arc::new(routes);
@@ -14,13 +24,13 @@ pub fn serve(routes: Vec<(String, Vec<u8>)>) -> String {
         for stream in listener.incoming() {
             let Ok(mut stream) = stream else { continue };
             let routes = routes.clone();
-            thread::spawn(move || handle(&mut stream, &routes));
+            thread::spawn(move || handle(&mut stream, &routes, chunk_delay_ms));
         }
     });
     addr
 }
 
-fn handle(stream: &mut std::net::TcpStream, routes: &[(String, Vec<u8>)]) {
+fn handle(stream: &mut std::net::TcpStream, routes: &[(String, Vec<u8>)], chunk_delay_ms: u64) {
     let mut buf = [0u8; 8192];
     let n = match stream.read(&mut buf) {
         Ok(n) => n,
@@ -80,5 +90,14 @@ fn handle(stream: &mut std::net::TcpStream, routes: &[(String, Vec<u8>)]) {
     }
     head.push_str("\r\n");
     let _ = stream.write_all(head.as_bytes());
-    let _ = stream.write_all(body);
+    if chunk_delay_ms > 0 {
+        for chunk in body.chunks(64 * 1024) {
+            if stream.write_all(chunk).is_err() {
+                return;
+            }
+            thread::sleep(Duration::from_millis(chunk_delay_ms));
+        }
+    } else {
+        let _ = stream.write_all(body);
+    }
 }

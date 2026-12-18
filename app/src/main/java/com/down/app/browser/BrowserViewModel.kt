@@ -84,6 +84,7 @@ data class QualityOption(
     val label: String,
     val url: String,
     val dashVideoIndex: Int? = null,
+    val audioOnly: Boolean = false,
 )
 
 data class QualityPrompt(val item: MediaItem, val options: List<QualityOption>)
@@ -434,13 +435,27 @@ class BrowserViewModel(app: Application) : AndroidViewModel(app) {
         val prompt = _ui.value.qualityPrompt ?: return
         _ui.value = _ui.value.copy(qualityPrompt = null)
         val item = prompt.item
-        val titled = item.copy(title = "${item.title} (${option.label})")
+        val titled = item.copy(
+            title = "${item.title} (${option.label})",
+            audioOnly = option.audioOnly,
+        )
         if (option.dashVideoIndex == null) {
-            // Varian HLS punya URL playlist sendiri.
+            // Varian HLS/audio punya URL playlist sendiri.
             enqueue(titled.copy(url = option.url))
         } else {
             enqueue(titled, option.dashVideoIndex)
         }
+    }
+
+    /** Unduh cuma track audionya, hasilnya M4A. */
+    fun downloadAudioOnly(item: MediaItem) {
+        if (item.isBlob) {
+            // Blob belum bisa dipisah tracknya di tahap ini; pakai jalur biasa.
+            downloadMedia(item)
+            return
+        }
+        val audioItem = item.copy(audioOnly = true, title = "${item.title} (audio)")
+        if (isolatedIncognito) handOffUrl(audioItem) else repository.enqueue(audioItem)
     }
 
     /** Daftar varian HLS atau representasi video DASH untuk manifest ini. */
@@ -449,15 +464,24 @@ class BrowserViewModel(app: Application) : AndroidViewModel(app) {
         val text = fetchText(item.url, referer) ?: return emptyList()
         if (item.url.contains(".mpd", true)) {
             val manifest = parseDashManifest(text, item.url)
-            return manifest.videoOptions.mapIndexed { index, track ->
+            val videos = manifest.videoOptions.mapIndexed { index, track ->
                 QualityOption(
                     label = qualityLabel(track.height, track.bandwidth, track.codecs),
                     url = item.url,
                     dashVideoIndex = index,
                 )
             }
+            val audio = if (manifest.audio != null) {
+                listOf(QualityOption("Audio aja", item.url, audioOnly = true))
+            } else {
+                emptyList()
+            }
+            return videos + audio
         }
-        return parseHlsVariants(text, item.url)
+        val variants = parseHlsVariants(text, item.url)
+        val audio = HlsVariants.audioPlaylist(text, item.url)
+            ?.let { QualityOption("Audio aja", it, audioOnly = true) }
+        return variants + listOfNotNull(audio)
     }
 
     private fun qualityLabel(height: Int, bandwidth: Long, fallback: String = "video"): String =
@@ -496,6 +520,7 @@ class BrowserViewModel(app: Application) : AndroidViewModel(app) {
             putExtra(DownloadService.EXTRA_PAGE_URL, item.pageUrl)
             putExtra(DownloadService.EXTRA_TITLE, item.title)
             putExtra(DownloadService.EXTRA_KIND, item.kind.name)
+            putExtra(DownloadService.EXTRA_AUDIO_ONLY, item.audioOnly)
         }
         runCatching { context.startForegroundService(intent) }
         main.post { Toast.makeText(context, "Masuk antrean unduhan", Toast.LENGTH_SHORT).show() }

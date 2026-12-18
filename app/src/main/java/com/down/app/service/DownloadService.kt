@@ -45,6 +45,7 @@ class DownloadService : Service() {
                             pageUrl = intent.getStringExtra(EXTRA_PAGE_URL) ?: "",
                             kind = kind,
                             title = intent.getStringExtra(EXTRA_TITLE) ?: "",
+                            audioOnly = intent.getBooleanExtra(EXTRA_AUDIO_ONLY, false),
                         ),
                     )
                 }
@@ -181,6 +182,7 @@ class DownloadService : Service() {
         const val EXTRA_PAGE_URL = "page_url"
         const val EXTRA_TITLE = "title"
         const val EXTRA_KIND = "kind"
+        const val EXTRA_AUDIO_ONLY = "audio_only"
         const val EXTRA_PATH = "path"
         const val EXTRA_MIME = "mime"
     }

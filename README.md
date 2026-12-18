@@ -18,7 +18,8 @@ Buka situs kayak browser biasa, dan kalau ada video yang nggak punya tombol down
   background service + notifikasi dengan aksi jeda/lanjut semua, progres per segmen.
 - **HLS & DASH downloader**: segmen diunduh paralel (beberapa sekaligus) lalu disusun sesuai urutan,
   dengan resume. HLS dukung AES-128 (bukan DRM). DASH memilih video/audio terbaik lalu di-mux jadi
-  MP4. Hasil HLS digabung jadi `.ts`/`.mp4`. Kualitas (resolusi) bisa dipilih sebelum unduh.
+  MP4. Hasil HLS digabung jadi `.ts`/`.mp4`. Kualitas (resolusi) bisa dipilih sebelum unduh,
+  dan audio bisa diunduh sendiri sebagai M4A.
 - **Simpan ke folder Download/Down** via MediaStore (Android 10+) atau path langsung (Android 9).
 
 ## Arsitektur

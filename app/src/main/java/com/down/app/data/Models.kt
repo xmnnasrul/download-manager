@@ -11,6 +11,8 @@ data class MediaItem(
     val isBlob: Boolean = false,
     val mime: String? = null,
     val capturedAt: Long = 0L,
+    /** Ambil track audio-nya saja, simpan sebagai M4A. */
+    val audioOnly: Boolean = false,
 )
 
 enum class DownloadStatus { QUEUED, RUNNING, PAUSED, DONE, FAILED }
@@ -34,6 +36,7 @@ data class DownloadItem(
     val waitingForWifi: Boolean = false,
     /** Representasi video DASH yang dipilih user, null = otomatis yang terbaik. */
     val dashVideoIndex: Int? = null,
+    val audioOnly: Boolean = false,
 )
 
 data class HistoryEntry(val url: String, val title: String, val timestamp: Long)

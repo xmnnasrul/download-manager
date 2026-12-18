@@ -47,6 +47,20 @@ object HlsVariants {
         return found.sortedByDescending { it.height }
     }
 
+    /** Playlist audio terpisah dari `#EXT-X-MEDIA:TYPE=AUDIO`, kalau ada. */
+    fun audioPlaylist(text: String, baseUrl: String): String? {
+        val base = runCatching { URI(baseUrl) }.getOrNull() ?: return null
+        for (line in text.lines()) {
+            val trimmed = line.trim()
+            if (!trimmed.startsWith("#EXT-X-MEDIA:")) continue
+            val attrs = trimmed.substringAfter(':')
+            if (!attrs.contains("TYPE=AUDIO", ignoreCase = true)) continue
+            val uri = Regex("URI=\"([^\"]+)\"").find(attrs)?.groupValues?.get(1) ?: continue
+            return runCatching { base.resolve(uri).toString() }.getOrNull()
+        }
+        return null
+    }
+
     private fun label(height: Int, bandwidth: Long, index: Int): String = buildString {
         if (height > 0) append("${height}p")
         if (bandwidth > 0) {

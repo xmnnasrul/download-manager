@@ -94,6 +94,7 @@ class DownloadRepository private constructor(private val context: Context) {
             isDash = isDash,
             status = DownloadStatus.QUEUED,
             dashVideoIndex = dashVideoIndex,
+            audioOnly = media.audioOnly,
         )
         _items.update { it + item }
         jobs[id] = scope.launch { process(id) }
@@ -301,8 +302,13 @@ class DownloadRepository private constructor(private val context: Context) {
             return
         }
 
+        if (item.audioOnly && audio == null) {
+            fail(id, "Track audio nggak ada di manifest ini")
+            return
+        }
+
         // File tunggal (SegmentBase): unduh apa adanya.
-        if (video?.singleFile == true && audio == null) {
+        if (!item.audioOnly && video?.singleFile == true && audio == null) {
             val temp = tempFile(id)
             if (!fetchUrl(video.segmentUrls.first(), temp, referer)) {
                 fail(id, "Gagal ngunduh file DASH")
@@ -313,7 +319,7 @@ class DownloadRepository private constructor(private val context: Context) {
         }
 
         val dir = File(tempDir(), "${id}_dash").apply { mkdirs() }
-        val tracks = listOfNotNull(video, audio)
+        val tracks = if (item.audioOnly) listOfNotNull(audio) else listOfNotNull(video, audio)
         val segmentCount = tracks.sumOf {
             (if (it.initUrl != null) 1 else 0) + it.segmentUrls.size
         }

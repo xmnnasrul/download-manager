@@ -508,6 +508,10 @@ fun BrowserScreen(viewModel: BrowserViewModel) {
                 viewModel.downloadMedia(item)
                 showMedia = false
             },
+            onDownloadAudio = { item ->
+                viewModel.downloadAudioOnly(item)
+                showMedia = false
+            },
             onDownloadAll = { list ->
                 list.forEach { viewModel.downloadMedia(it) }
                 showMedia = false
@@ -656,6 +660,7 @@ private fun MediaSheet(
     filter: MediaKind?,
     onFilter: (MediaKind?) -> Unit,
     onDownload: (MediaItem) -> Unit,
+    onDownloadAudio: (MediaItem) -> Unit,
     onDownloadAll: (List<MediaItem>) -> Unit,
     onPreview: (MediaItem) -> Unit,
     onDismiss: () -> Unit,
@@ -724,7 +729,7 @@ private fun MediaSheet(
                     verticalArrangement = Arrangement.spacedBy(4.dp),
                 ) {
                     items(filtered, key = { it.url }) { item ->
-                        MediaRow(item, onDownload, onPreview)
+                        MediaRow(item, onDownload, onDownloadAudio, onPreview)
                     }
                 }
             }
@@ -736,6 +741,7 @@ private fun MediaSheet(
 private fun MediaRow(
     item: MediaItem,
     onDownload: (MediaItem) -> Unit,
+    onDownloadAudio: (MediaItem) -> Unit,
     onPreview: (MediaItem) -> Unit,
 ) {
     Row(
@@ -792,6 +798,13 @@ private fun MediaRow(
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
+        }
+        if (item.kind == MediaKind.VIDEO || item.kind == MediaKind.STREAM ||
+            item.kind == MediaKind.BLOB
+        ) {
+            IconButton(onClick = { onDownloadAudio(item) }) {
+                Icon(Icons.Rounded.MusicNote, contentDescription = "Unduh audio aja")
+            }
         }
         FilledTonalIconButton(onClick = { onDownload(item) }) {
             Icon(Icons.Rounded.Download, contentDescription = "Unduh")

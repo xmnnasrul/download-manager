@@ -2,6 +2,7 @@ package com.down.app.data
 
 import android.media.MediaCodec
 import android.media.MediaExtractor
+import android.media.MediaFormat
 import android.media.MediaMuxer
 import java.io.File
 import java.nio.ByteBuffer
@@ -66,6 +67,59 @@ object Mp4Muxer {
             if (started) runCatching { muxer.stop() }
             runCatching { muxer.release() }
             sources.forEach { (extractor, _) -> runCatching { extractor.release() } }
+            if (!success) dest.delete()
+        }
+    }
+
+    /** Ambil track audio saja dari file video/audio, simpan sebagai M4A. */
+    fun extractAudio(input: File, dest: File): Boolean {
+        val extractor = MediaExtractor()
+        val muxer = MediaMuxer(dest.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
+        var started = false
+        var success = false
+        try {
+            extractor.setDataSource(input.absolutePath)
+            var audioTrack = -1
+            for (i in 0 until extractor.trackCount) {
+                val mime = extractor.getTrackFormat(i).getString(MediaFormat.KEY_MIME)
+                if (mime?.startsWith("audio/") == true) {
+                    audioTrack = i
+                    break
+                }
+            }
+            if (audioTrack < 0) return false
+            extractor.selectTrack(audioTrack)
+            val format = extractor.getTrackFormat(audioTrack)
+            val muxTrack = muxer.addTrack(format)
+            muxer.start()
+            started = true
+            val buffer = ByteBuffer.allocateDirect(1024 * 1024)
+            val info = MediaCodec.BufferInfo()
+            var written = 0L
+            while (true) {
+                val size = extractor.readSampleData(buffer, 0)
+                if (size < 0) break
+                info.offset = 0
+                info.size = size
+                info.presentationTimeUs = extractor.sampleTime
+                info.flags = if (extractor.sampleFlags and MediaExtractor.SAMPLE_FLAG_SYNC != 0) {
+                    MediaCodec.BUFFER_FLAG_KEY_FRAME
+                } else {
+                    0
+                }
+                muxer.writeSampleData(muxTrack, buffer, info)
+                written += size
+                buffer.clear()
+                if (!extractor.advance()) break
+            }
+            success = written > 0 && dest.length() > 0
+            return success
+        } catch (_: Throwable) {
+            return false
+        } finally {
+            if (started) runCatching { muxer.stop() }
+            runCatching { muxer.release() }
+            runCatching { extractor.release() }
             if (!success) dest.delete()
         }
     }

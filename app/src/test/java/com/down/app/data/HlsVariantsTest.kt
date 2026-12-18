@@ -1,6 +1,7 @@
 package com.down.app.data
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -31,6 +32,26 @@ class HlsVariantsTest {
     fun mediaPlaylistHasNoVariants() {
         val text = "#EXTM3U\n#EXTINF:4,\nseg0.ts\n#EXTINF:4,\nseg1.ts\n"
         assertTrue(HlsVariants.parse(text, "https://x/y.m3u8").isEmpty())
+    }
+
+    @Test
+    fun findsSeparateAudioPlaylist() {
+        val text = """
+            #EXTM3U
+            #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="aud",NAME="English",URI="audio/en.m3u8"
+            #EXT-X-STREAM-INF:BANDWIDTH=100000
+            v/index.m3u8
+        """.trimIndent()
+        assertEquals(
+            "https://x/audio/en.m3u8",
+            HlsVariants.audioPlaylist(text, "https://x/master.m3u8"),
+        )
+    }
+
+    @Test
+    fun noAudioPlaylistWhenMuxed() {
+        val text = "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=100000\nv.m3u8\n"
+        assertNull(HlsVariants.audioPlaylist(text, "https://x/master.m3u8"))
     }
 
     @Test

@@ -47,6 +47,7 @@ fn handles() -> &'static Mutex<HashMap<i64, HlsHandle>> {
 fn fetch_bytes(client: &Client, url: &str) -> Result<Vec<u8>, String> {
     let resp = client
         .get(url)
+        .timeout(Duration::from_secs(120))
         .send()
         .map_err(crate::download::reqwest_error)?;
     if !resp.status().is_success() {

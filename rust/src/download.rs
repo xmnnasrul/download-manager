@@ -14,7 +14,10 @@ use reqwest::StatusCode;
 
 /// File lebih besar dari ini didownload dengan beberapa koneksi paralel (kalau server mendukung).
 const PARALLEL_THRESHOLD: u64 = 4 * 1024 * 1024;
-const PARALLEL_PARTS: usize = 4;
+/// Jumlah koneksi paralel maksimal. Blok dibagi dinamis ke worker-worker ini.
+const PARALLEL_WORKERS: usize = 15;
+/// Satu blok dicoba maksimal sekian kali (bisa oleh worker berbeda).
+const MAX_BLOCK_ATTEMPTS: u32 = 6;
 
 enum State {
     Streaming {
@@ -26,17 +29,27 @@ enum State {
     Parallel(ParallelState),
 }
 
+/// Satu potongan file yang diunduh oleh worker mana pun yang sedang kosong.
+struct Block {
+    start: u64,
+    end: u64,
+    /// Byte berikutnya yang harus ditulis (posisi resume).
+    offset: u64,
+    attempts: u32,
+    taken: bool,
+    done: bool,
+}
+
 struct ParallelState {
     threads: Vec<JoinHandle<()>>,
     written: Arc<AtomicU64>,
     cancel: Arc<AtomicBool>,
     done: Arc<AtomicU64>,
     total: u64,
-    path: PathBuf,
+    block_size: u64,
     progress_file: PathBuf,
     url: String,
-    offsets: Arc<Mutex<Vec<u64>>>,
-    expected_ends: Vec<u64>,
+    blocks: Arc<Mutex<Vec<Block>>>,
 }
 
 pub struct DlHandle {
@@ -189,6 +202,11 @@ fn start_streaming(client: Client, url: &str, path: &str, referer: &str) -> Resu
     Ok(id)
 }
 
+/// Ukuran blok adaptif: sekitar 8 blok per worker, dibatasi 1-8 MB.
+fn block_size(total: u64) -> u64 {
+    (total / (PARALLEL_WORKERS as u64 * 8)).clamp(1024 * 1024, 8 * 1024 * 1024)
+}
+
 fn start_parallel(
     client: &Client,
     url: &str,
@@ -197,36 +215,41 @@ fn start_parallel(
     total: u64,
     referer: &str,
 ) -> Result<i64, String> {
-    let parts = PARALLEL_PARTS;
-    let chunk = total / parts as u64;
-    let ranges: Vec<(u64, u64)> = (0..parts)
+    let size = block_size(total);
+    let count = total.div_ceil(size) as usize;
+    let mut blocks: Vec<Block> = (0..count)
         .map(|i| {
-            let start = i as u64 * chunk;
-            let end = if i == parts - 1 {
-                total - 1
-            } else {
-                start + chunk - 1
-            };
-            (start, end)
+            let start = i as u64 * size;
+            let end = ((i as u64 + 1) * size - 1).min(total - 1);
+            Block {
+                start,
+                end,
+                offset: start,
+                attempts: 0,
+                taken: false,
+                done: false,
+            }
         })
         .collect();
-    let expected_ends: Vec<u64> = ranges.iter().map(|(_, e)| *e).collect();
 
-    // Resume dari meta kalau URL dan ukuran file masih cocok.
-    let mut offsets: Vec<u64> = ranges.iter().map(|(s, _)| *s).collect();
+    // Resume dari progress v2 kalau URL, ukuran file, dan ukuran blok masih cocok.
     let mut resume = false;
     if path.exists() {
         if let Ok(meta) = std::fs::read_to_string(progress_file) {
             let mut lines = meta.lines();
-            let saved_url = lines.next().unwrap_or("");
-            let saved_total: u64 = lines.next().and_then(|v| v.parse().ok()).unwrap_or(0);
-            if saved_url == url && saved_total == total {
-                for (i, line) in lines.enumerate().take(parts) {
-                    if let Ok(v) = line.parse::<u64>() {
-                        offsets[i] = v.clamp(ranges[i].0, ranges[i].1 + 1);
+            if lines.next() == Some("v2") {
+                let saved_url = lines.next().unwrap_or("");
+                let saved_total: u64 = lines.next().and_then(|v| v.parse().ok()).unwrap_or(0);
+                let saved_size: u64 = lines.next().and_then(|v| v.parse().ok()).unwrap_or(0);
+                if saved_url == url && saved_total == total && saved_size == size {
+                    for (i, line) in lines.enumerate().take(count) {
+                        if let Ok(v) = line.parse::<u64>() {
+                            blocks[i].offset = v.clamp(blocks[i].start, blocks[i].end + 1);
+                            blocks[i].done = blocks[i].offset > blocks[i].end;
+                        }
                     }
+                    resume = true;
                 }
-                resume = true;
             }
         }
     }
@@ -238,68 +261,94 @@ fn start_parallel(
             .open(path)
             .map_err(|e| e.to_string())?
     } else {
-        let f = OpenOptions::new()
+        OpenOptions::new()
             .read(true)
             .write(true)
             .create(true)
             .truncate(true)
             .open(path)
-            .map_err(|e| e.to_string())?;
-        f
+            .map_err(|e| e.to_string())?
     };
     let file = Arc::new(file);
-    let initial: u64 = offsets
-        .iter()
-        .zip(&ranges)
-        .map(|(o, (s, _))| o.saturating_sub(*s))
-        .sum();
-    let offsets = Arc::new(Mutex::new(offsets));
+    let initial: u64 = blocks.iter().map(|b| b.offset - b.start).sum();
     let written = Arc::new(AtomicU64::new(initial));
     let cancel = Arc::new(AtomicBool::new(false));
     let done = Arc::new(AtomicU64::new(0));
+    let blocks = Arc::new(Mutex::new(blocks));
     let mut threads = Vec::new();
 
-    for (i, (_, range_end)) in ranges.iter().enumerate() {
+    for _ in 0..PARALLEL_WORKERS {
         let client = client.clone();
         let url = url.to_string();
         let referer = referer.to_string();
         let file = file.clone();
-        let offsets = offsets.clone();
         let written = written.clone();
         let cancel = cancel.clone();
         let done = done.clone();
-        let begin = offsets.lock().unwrap()[i];
-        let range_end = *range_end;
+        let blocks = blocks.clone();
         threads.push(std::thread::spawn(move || {
-            // Tiap bagian punya retry sendiri: kalau koneksi putus di tengah,
-            // sambung lagi dari posisi terakhir, bukan mengulang dari awal.
-            let mut pos = begin;
-            let mut attempts = 0u32;
-            while pos <= range_end && attempts < 3 && !cancel.load(Ordering::Relaxed) {
+            let mut buf = vec![0u8; 64 * 1024];
+            loop {
+                if cancel.load(Ordering::Relaxed) {
+                    break;
+                }
+                // Ambil blok berikutnya yang belum selesai dan belum dipegang worker lain.
+                let picked = {
+                    let mut guard = blocks.lock().unwrap();
+                    guard.iter_mut().enumerate().find_map(|(index, block)| {
+                        if block.done || block.taken || block.offset > block.end {
+                            None
+                        } else {
+                            block.taken = true;
+                            Some((index, block.offset, block.end))
+                        }
+                    })
+                };
+                let Some((index, begin, end)) = picked else {
+                    // Nggak ada blok siap sekarang. Kalau masih ada blok yang
+                    // dipegang worker lain, tunggu di sini - nanti kalau blok itu
+                    // gagal, worker ini yang bantu mengulang.
+                    let settled = {
+                        let guard = blocks.lock().unwrap();
+                        guard.iter().all(|b| b.done || b.offset > b.end)
+                    };
+                    if settled {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(100));
+                    continue;
+                };
+
+                let mut pos = begin;
                 let mut req = client
                     .get(&url)
-                    .header(RANGE, format!("bytes={}-{}", pos, range_end));
+                    .header(RANGE, format!("bytes={}-{}", pos, end))
+                    // Koneksi yang menggantung tanpa data dilepas setelah 60 detik,
+                    // supaya bloknya bisa diulang worker lain.
+                    .timeout(Duration::from_secs(60));
                 if !referer.is_empty() {
                     req = req.header(REFERER, &referer);
                 }
+                let mut connected = false;
                 if let Ok(mut resp) = req.send() {
                     // Wajib 206: kalau server abaikan Range dan kirim 200,
-                    // isinya dari awal file dan bakal menimpa bagian lain.
+                    // isinya dari awal file dan bakal menimpa blok lain.
                     if resp.status() == StatusCode::PARTIAL_CONTENT {
-                        let mut buf = vec![0u8; 64 * 1024];
+                        connected = true;
                         loop {
-                            if cancel.load(Ordering::Relaxed) {
+                            if cancel.load(Ordering::Relaxed) || pos > end {
                                 break;
                             }
                             match resp.read(&mut buf) {
                                 Ok(0) => break,
                                 Ok(n) => {
+                                    let n = n.min((end - pos + 1) as usize);
                                     if file.write_at(&buf[..n], pos).is_err() {
                                         break;
                                     }
                                     pos += n as u64;
                                     written.fetch_add(n as u64, Ordering::Relaxed);
-                                    offsets.lock().unwrap()[i] = pos;
+                                    blocks.lock().unwrap()[index].offset = pos;
                                     throttle(n as u64);
                                 }
                                 Err(_) => break,
@@ -307,12 +356,25 @@ fn start_parallel(
                         }
                     }
                 }
-                if pos > range_end {
-                    break;
+
+                let mut guard = blocks.lock().unwrap();
+                let block = &mut guard[index];
+                block.taken = false;
+                if pos > end {
+                    block.done = true;
+                } else {
+                    // Percobaan cuma dihitung kalau nggak ada progres sama sekali,
+                    // jadi koneksi lambat yang terus jalan nggak menyerah di tengah.
+                    block.attempts = if pos > begin { 0 } else { block.attempts + 1 };
+                    if block.attempts >= MAX_BLOCK_ATTEMPTS {
+                        // Menyerah buat blok ini; blok lain tetap jalan.
+                        block.done = true;
+                    }
                 }
-                attempts += 1;
-                if attempts < 3 {
-                    std::thread::sleep(Duration::from_millis(500 << (attempts - 1)));
+                drop(guard);
+                if !connected && !cancel.load(Ordering::Relaxed) {
+                    // Kasih kesempatan worker lain ambil alih.
+                    std::thread::sleep(Duration::from_millis(200));
                 }
             }
             done.fetch_add(1, Ordering::SeqCst);
@@ -329,11 +391,10 @@ fn start_parallel(
                 cancel,
                 done,
                 total,
-                path: path.clone(),
+                block_size: size,
                 progress_file: progress_file.clone(),
                 url: url.to_string(),
-                offsets,
-                expected_ends,
+                blocks,
             }),
         },
     );
@@ -370,13 +431,12 @@ pub fn next(handle: i64, max_bytes: i64) -> i64 {
             }
         }
         State::Parallel(p) => {
+            // Tunggu semua worker benar-benar keluar: worker yang masih
+            // nyangkut di satu blok nggak boleh dianggap selesai.
             if p.done.load(Ordering::SeqCst) >= p.threads.len() as u64 {
-                let offsets = p.offsets.lock().unwrap();
-                let complete = offsets
-                    .iter()
-                    .zip(&p.expected_ends)
-                    .all(|(offset, end)| offset > end);
-                drop(offsets);
+                let blocks = p.blocks.lock().unwrap();
+                let complete = blocks.iter().all(|b| b.offset > b.end);
+                drop(blocks);
                 if complete {
                     let _ = std::fs::remove_file(&p.progress_file);
                     return 0;
@@ -422,17 +482,23 @@ pub fn close(handle: i64) -> i64 {
                 for t in p.threads.drain(..) {
                     let _ = t.join();
                 }
-                let offsets = p.offsets.lock().unwrap().clone();
-                let mut meta = String::new();
-                meta.push_str(&p.url);
-                meta.push('\n');
-                meta.push_str(&p.total.to_string());
-                meta.push('\n');
-                for offset in offsets {
-                    meta.push_str(&offset.to_string());
+                let blocks = p.blocks.lock().unwrap();
+                if blocks.iter().all(|b| b.offset > b.end) {
+                    let _ = std::fs::remove_file(&p.progress_file);
+                } else {
+                    let mut meta = String::from("v2\n");
+                    meta.push_str(&p.url);
                     meta.push('\n');
+                    meta.push_str(&p.total.to_string());
+                    meta.push('\n');
+                    meta.push_str(&p.block_size.to_string());
+                    meta.push('\n');
+                    for block in blocks.iter() {
+                        meta.push_str(&block.offset.to_string());
+                        meta.push('\n');
+                    }
+                    let _ = std::fs::write(&p.progress_file, meta);
                 }
-                let _ = std::fs::write(&p.progress_file, meta);
                 p.written.load(Ordering::Relaxed) as i64
             }
         },
@@ -449,6 +515,45 @@ mod tests {
         assert_eq!(parse_content_range_total("bytes 100-199/200"), Some(200));
         assert_eq!(parse_content_range_total("bytes */500"), Some(500));
         assert_eq!(parse_content_range_total("garbage"), None);
+    }
+
+    #[test]
+    fn block_size_is_adaptive() {
+        assert_eq!(block_size(4 * 1024 * 1024), 1024 * 1024);
+        assert_eq!(block_size(1024 * 1024 * 1024), 8 * 1024 * 1024);
+        let mid = block_size(120 * 1024 * 1024);
+        assert!((1024 * 1024..=8 * 1024 * 1024).contains(&mid));
+    }
+
+    #[test]
+    fn parallel_resume_continues_from_saved_offsets() {
+        let data: Vec<u8> = (0..8 * 1024 * 1024).map(|i| (i % 251) as u8).collect();
+        let addr = crate::test_util::serve_slow(vec![("/slow.bin".to_string(), data.clone())], 50);
+        let dir = std::env::temp_dir().join(format!("dl_resume_test_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("slow.bin");
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(format!("{}.parts", path.display()));
+        let url = format!("http://{}/slow.bin", addr);
+
+        let handle = create(&url, path.to_str().unwrap(), "down-test", "").unwrap();
+        assert!(next(handle, 256 * 1024) > 0);
+        let saved = close(handle);
+        assert!(saved > 0 && (saved as u64) < data.len() as u64, "harusnya baru sebagian");
+        assert!(
+            std::path::Path::new(&format!("{}.parts", path.display())).exists(),
+            "progress harus tersimpan"
+        );
+
+        // Buka lagi: harus melanjutkan dari offset yang tersimpan.
+        let handle = create(&url, path.to_str().unwrap(), "down-test", "").unwrap();
+        let mut guard = 0;
+        while next(handle, 256 * 1024) > 0 {
+            guard += 1;
+            assert!(guard < 5000, "download nggak pernah selesai");
+        }
+        close(handle);
+        assert_eq!(std::fs::read(&path).unwrap(), data);
     }
 
     #[test]

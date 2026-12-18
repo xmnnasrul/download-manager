@@ -10,6 +10,7 @@ data class MediaItem(
     val size: Long? = null,
     val isBlob: Boolean = false,
     val mime: String? = null,
+    val capturedAt: Long = 0L,
 )
 
 enum class DownloadStatus { QUEUED, RUNNING, PAUSED, DONE, FAILED }
@@ -29,6 +30,7 @@ data class DownloadItem(
     val filePath: String? = null,
     val error: String? = null,
     val isHls: Boolean = false,
+    val waitingForWifi: Boolean = false,
 )
 
 data class HistoryEntry(val url: String, val title: String, val timestamp: Long)

@@ -12,28 +12,35 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Download
-import androidx.compose.material.icons.filled.Language
-import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material.icons.rounded.Download
+import androidx.compose.material.icons.rounded.Language
+import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
+import androidx.compose.material3.NavigationBarItemDefaults
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.core.content.ContextCompat
+import androidx.core.view.WindowCompat
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.down.app.browser.BrowserViewModel
+import com.down.app.data.SettingsStore
 import com.down.app.ui.BrowserScreen
 import com.down.app.ui.DownloadsScreen
 import com.down.app.ui.DownTheme
 import com.down.app.ui.SettingsScreen
+import com.down.app.ui.ThemeMode
+import com.down.app.ui.resolveDark
 
 class MainActivity : ComponentActivity() {
 
@@ -47,7 +54,18 @@ class MainActivity : ComponentActivity() {
         requestNeededPermissions()
         pendingUrl = intent?.dataString
         setContent {
-            DownTheme {
+            val store = remember { SettingsStore.get(this) }
+            val themeMode by store.themeMode.collectAsState()
+            val mode = ThemeMode.fromId(themeMode)
+            val dark = mode.resolveDark()
+            LaunchedEffect(dark) {
+                WindowCompat.getInsetsController(window, window.decorView).apply {
+                    isAppearanceLightStatusBars = !dark
+                    isAppearanceLightNavigationBars = !dark
+                }
+                window.navigationBarColor = if (dark) 0xFF16131F.toInt() else 0xFFF6F2FC.toInt()
+            }
+            DownTheme(themeMode = mode) {
                 DownRoot(pendingUrl)
             }
         }
@@ -85,29 +103,49 @@ fun DownRoot(initialUrl: String? = null) {
     var screen by remember { mutableStateOf(Screen.Browser) }
 
     LaunchedEffect(initialUrl) {
-        if (!initialUrl.isNullOrBlank()) browserViewModel.loadUrl(initialUrl)
+        if (!initialUrl.isNullOrBlank()) {
+            screen = Screen.Browser
+            browserViewModel.loadUrl(initialUrl)
+        }
     }
 
     Scaffold(
         bottomBar = {
-            NavigationBar {
+            NavigationBar(
+                containerColor = MaterialTheme.colorScheme.surfaceContainer,
+            ) {
                 NavigationBarItem(
                     selected = screen == Screen.Browser,
                     onClick = { screen = Screen.Browser },
-                    icon = { Icon(Icons.Default.Language, contentDescription = null) },
+                    icon = { Icon(Icons.Rounded.Language, contentDescription = null) },
                     label = { Text("Browser") },
+                    colors = NavigationBarItemDefaults.colors(
+                        indicatorColor = MaterialTheme.colorScheme.primaryContainer,
+                        selectedIconColor = MaterialTheme.colorScheme.onPrimaryContainer,
+                        selectedTextColor = MaterialTheme.colorScheme.primary,
+                    ),
                 )
                 NavigationBarItem(
                     selected = screen == Screen.Downloads,
                     onClick = { screen = Screen.Downloads },
-                    icon = { Icon(Icons.Default.Download, contentDescription = null) },
+                    icon = { Icon(Icons.Rounded.Download, contentDescription = null) },
                     label = { Text("Unduhan") },
+                    colors = NavigationBarItemDefaults.colors(
+                        indicatorColor = MaterialTheme.colorScheme.primaryContainer,
+                        selectedIconColor = MaterialTheme.colorScheme.onPrimaryContainer,
+                        selectedTextColor = MaterialTheme.colorScheme.primary,
+                    ),
                 )
                 NavigationBarItem(
                     selected = screen == Screen.Settings,
                     onClick = { screen = Screen.Settings },
-                    icon = { Icon(Icons.Default.Settings, contentDescription = null) },
+                    icon = { Icon(Icons.Rounded.Settings, contentDescription = null) },
                     label = { Text("Setelan") },
+                    colors = NavigationBarItemDefaults.colors(
+                        indicatorColor = MaterialTheme.colorScheme.primaryContainer,
+                        selectedIconColor = MaterialTheme.colorScheme.onPrimaryContainer,
+                        selectedTextColor = MaterialTheme.colorScheme.primary,
+                    ),
                 )
             }
         },

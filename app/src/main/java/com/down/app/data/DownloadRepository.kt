@@ -133,10 +133,10 @@ class DownloadRepository private constructor(private val context: Context) {
             val item = find(id) ?: return
             if (item.status == DownloadStatus.DONE) return
             if (!canDownloadNow()) {
-                update(id) { it.copy(status = DownloadStatus.QUEUED) }
+                update(id) { it.copy(status = DownloadStatus.QUEUED, waitingForWifi = true) }
                 return
             }
-            update(id) { it.copy(status = DownloadStatus.RUNNING, error = null, speed = 0) }
+            update(id) { it.copy(status = DownloadStatus.RUNNING, error = null, speed = 0, waitingForWifi = false) }
             try {
                 if (item.isHls) downloadHls(id) else downloadDirect(id)
             } catch (ce: CancellationException) {
@@ -397,7 +397,7 @@ class DownloadRepository private constructor(private val context: Context) {
         if (!canDownloadNow()) return
         _items.value.filter { it.status == DownloadStatus.QUEUED }.forEach { item ->
             if (jobs[item.id]?.isActive != true) {
-                update(item.id) { it.copy(error = null) }
+                update(item.id) { it.copy(error = null, waitingForWifi = false) }
                 jobs[item.id] = scope.launch { process(item.id) }
             }
         }
@@ -408,6 +408,9 @@ class DownloadRepository private constructor(private val context: Context) {
             ensureService()
         }
     }
+
+    /** Cek ulang antrean, mis. setelah setelan "cuma Wi-Fi" diubah. */
+    fun kick() = resumeWaiting()
 
     fun clearFinished() {
         _items.update { list -> list.filterNot { it.status == DownloadStatus.DONE || it.status == DownloadStatus.FAILED } }

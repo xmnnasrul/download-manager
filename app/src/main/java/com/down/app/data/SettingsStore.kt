@@ -43,6 +43,9 @@ class SettingsStore private constructor(context: Context) {
     private val _wifiOnly = MutableStateFlow(prefs.getBoolean(KEY_WIFI_ONLY, false))
     val wifiOnly: StateFlow<Boolean> = _wifiOnly.asStateFlow()
 
+    private val _themeMode = MutableStateFlow(prefs.getString(KEY_THEME_MODE, "system") ?: "system")
+    val themeMode: StateFlow<String> = _themeMode.asStateFlow()
+
     var userAgent: String
         get() = prefs.getString(KEY_USER_AGENT, "") ?: ""
         set(value) {
@@ -150,6 +153,11 @@ class SettingsStore private constructor(context: Context) {
         _wifiOnly.value = enabled
     }
 
+    fun setThemeMode(mode: String) {
+        prefs.edit().putString(KEY_THEME_MODE, mode).apply()
+        _themeMode.value = mode
+    }
+
     fun exportBookmarks(): String {
         val arr = JSONArray()
         _bookmarks.value.forEach { b -> arr.put(JSONObject().put("url", b.url).put("title", b.title)) }
@@ -242,6 +250,7 @@ class SettingsStore private constructor(context: Context) {
         private const val KEY_USER_AGENT = "user_agent"
         private const val KEY_SEARCH_ENGINE = "search_engine"
         private const val KEY_WIFI_ONLY = "wifi_only"
+        private const val KEY_THEME_MODE = "theme_mode"
 
         @Volatile
         private var instance: SettingsStore? = null

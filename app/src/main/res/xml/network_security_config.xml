@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Browser harus bisa buka situs http biasa. TLS tetap dipakai untuk URL https,
+     dan verifikasi sertifikat native tetap jalan lewat rustls-platform-verifier. -->
+<network-security-config>
+    <base-config cleartextTrafficPermitted="true">
+        <trust-anchors>
+            <certificates src="system" />
+        </trust-anchors>
+    </base-config>
+</network-security-config>

@@ -7,6 +7,7 @@ Buka situs kayak browser biasa, dan kalau ada video yang nggak punya tombol down
 ## Fitur
 
 - **Browser**: banyak tab, tab incognito, riwayat, bookmark.
+- **Tampilan**: mode terang, gelap, atau ikut sistem - bisa diganti kapan aja dari Setelan.
 - **Adblock**: filter EasyList + EasyPrivacy + ABPindo, bisa update sendiri, whitelist per situs, element hiding. Semua matching jalan di Rust (`adblock-rust`).
 - **Sniffing media**: video langsung (mp4/webm), HLS (m3u8), gambar, audio, plus tangkapan `blob:`/MSE lewat hook JavaScript.
 - **Download manager**: antrean, pause/resume, background service + notifikasi, progres per segmen.
@@ -48,11 +49,14 @@ export ANDROID_NDK_HOME=$ANDROID_HOME/ndk/27.0.12077973
 
 APK ada di `app/build/outputs/apk/debug/app-debug.apk`.
 
-Build release (ditandatangani debug key untuk sekarang):
+Build release:
 
 ```bash
 ./gradlew :app:assembleRelease
 ```
+
+Kalau `keystore.properties` ada, release ditandatangani pakai release key;
+kalau tidak, jatuh ke debug key.
 
 ## Batasan yang jujur
 

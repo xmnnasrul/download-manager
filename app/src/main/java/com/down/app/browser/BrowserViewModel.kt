@@ -4,6 +4,10 @@ import android.annotation.SuppressLint
 import android.app.Application
 import android.content.Context
 import android.graphics.Bitmap
+import android.media.MediaCodec
+import android.media.MediaExtractor
+import android.media.MediaFormat
+import android.media.MediaMuxer
 import android.net.Uri
 import android.os.Handler
 import android.os.Looper
@@ -32,6 +36,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import java.io.ByteArrayInputStream
 import java.io.File
 import java.io.RandomAccessFile
+import java.nio.ByteBuffer
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicInteger
@@ -83,6 +88,7 @@ class BrowserViewModel(app: Application) : AndroidViewModel(app) {
         val file: File,
         val pageUrl: String,
         val tabId: Long,
+        val track: String,
         @Volatile var size: Long = 0,
         @Volatile var done: Boolean = false,
     )
@@ -197,17 +203,10 @@ class BrowserViewModel(app: Application) : AndroidViewModel(app) {
 
     fun downloadMedia(item: MediaItem) {
         if (item.isBlob) {
-            val capture = blobs[item.url] ?: return
+            val captures = blobKeys(item.url).mapNotNull { blobs[it] }
+            if (captures.isEmpty()) return
             blobExecutor.execute {
-                val dest = File(blobDir(), "blob_final_${System.currentTimeMillis()}.mp4")
-                runCatching {
-                    capture.file.copyTo(dest, overwrite = true)
-                    repository.importLocalFile(
-                        dest,
-                        "${item.title}_${System.currentTimeMillis()}",
-                        "video/mp4",
-                    )
-                }
+                muxBlobCaptures(captures, item)
             }
         } else {
             repository.enqueue(item)
@@ -259,7 +258,12 @@ class BrowserViewModel(app: Application) : AndroidViewModel(app) {
             override fun onPageStarted(view: WebView, url: String?, favicon: Bitmap?) {
                 if (url != null) {
                     if (url != tab.url) {
-                        synchronized(tab.media) { tab.media.clear() }
+                        // Jangan hapus media yang baru tertangkap milik halaman baru:
+                        // subresource cepat (mis. server lokal) bisa datang sebelum onPageStarted.
+                        val cutoff = System.currentTimeMillis() - 1500
+                        synchronized(tab.media) {
+                            tab.media.entries.removeAll { it.value.capturedAt < cutoff }
+                        }
                     }
                     tab.pendingMainMedia?.let { item ->
                         if (item.url == url) {
@@ -335,6 +339,7 @@ class BrowserViewModel(app: Application) : AndroidViewModel(app) {
                 pageUrl = pageUrl,
                 kind = kind,
                 title = fileNameFromUrl(url),
+                capturedAt = System.currentTimeMillis(),
             )
             if (tab.url == url) {
                 synchronized(tab.media) { tab.media[url] = item }
@@ -351,6 +356,7 @@ class BrowserViewModel(app: Application) : AndroidViewModel(app) {
                 pageUrl = pageUrl,
                 kind = kind,
                 title = fileNameFromUrl(url),
+                capturedAt = System.currentTimeMillis(),
             )
         }
         publishThrottled()
@@ -427,6 +433,7 @@ class BrowserViewModel(app: Application) : AndroidViewModel(app) {
                 pageUrl = pageUrl,
                 kind = mediaKind,
                 title = fileNameFromUrl(url),
+                capturedAt = System.currentTimeMillis(),
             )
         }
         publishThrottled()
@@ -436,12 +443,21 @@ class BrowserViewModel(app: Application) : AndroidViewModel(app) {
         pendingBlobs[url] = pageUrl
     }
 
-    fun onBlobChunk(tabId: Long, url: String, data: String) {
-        val capture = blobs[url] ?: synchronized(this) {
-            blobs[url] ?: run {
-                val pageUrl = pendingBlobs.remove(url) ?: ""
-                val file = File(blobDir(), "blob_${System.currentTimeMillis()}_${url.hashCode().toUInt()}.part")
-                BlobCapture(file, pageUrl, tabId).also { blobs[url] = it }
+    fun onBlobChunk(tabId: Long, url: String, data: String, mime: String) {
+        val track = when {
+            mime.startsWith("audio") -> "audio"
+            mime.startsWith("video") -> "video"
+            else -> "other"
+        }
+        val key = "$url|$track"
+        val capture = blobs[key] ?: synchronized(this) {
+            blobs[key] ?: run {
+                val pageUrl = pendingBlobs[url] ?: ""
+                val file = File(
+                    blobDir(),
+                    "blob_${System.currentTimeMillis()}_${url.hashCode().toUInt()}_$track.part",
+                )
+                BlobCapture(file, pageUrl, tabId, track).also { blobs[key] = it }
             }
         }
         blobExecutor.execute {
@@ -460,8 +476,11 @@ class BrowserViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun onBlobEnded(url: String) {
-        blobs[url]?.done = true
-        publishMediaThrottled(blobs[url]?.tabId ?: activeId)
+        val keys = blobKeys(url)
+        keys.forEach { blobs[it]?.done = true }
+        publishMediaThrottled(
+            keys.firstNotNullOfOrNull { blobs[it]?.tabId } ?: activeId,
+        )
     }
 
     fun onPageElements(tabId: Long, classes: String, ids: String) {
@@ -486,30 +505,47 @@ class BrowserViewModel(app: Application) : AndroidViewModel(app) {
     /** Sumber yang bisa diputar di preview: file hasil tangkapan blob kalau ada, selain itu URL asli. */
     fun previewSource(item: MediaItem): String {
         if (item.isBlob) {
-            val file = blobs[item.url]?.file
+            val file = mainCapture(item.url)?.file
             if (file != null && file.exists() && file.length() > 0) return "file://${file.absolutePath}"
         }
         return item.url
     }
 
-    private fun addBlobMedia(tabId: Long, url: String, size: Long) {
+    private fun addBlobMedia(tabId: Long, url: String) {
         val tab = tabs[tabId] ?: return
+        val main = mainCapture(url) ?: return
         synchronized(tab.media) {
             tab.media[url] = MediaItem(
                 url = url,
-                pageUrl = blobs[url]?.pageUrl ?: tab.url,
+                pageUrl = main.pageUrl.ifBlank { tab.url },
                 kind = MediaKind.BLOB,
-                title = "Video stream ${blobs[url]?.let { if (it.done) "(selesai)" else "(rekam)" } ?: ""}".trim(),
-                size = size,
+                title = "Video stream ${if (isBlobDone(url)) "(selesai)" else "(rekam)"}".trim(),
+                size = totalBlobSize(url),
                 isBlob = true,
+                capturedAt = System.currentTimeMillis(),
             )
         }
     }
 
+    private fun blobKeys(url: String): List<String> = blobs.keys.filter { it.startsWith("$url|") }
+
+    private fun mainCapture(url: String): BlobCapture? {
+        val captures = blobKeys(url).mapNotNull { blobs[it] }
+        return captures.firstOrNull { it.track == "video" } ?: captures.firstOrNull()
+    }
+
+    private fun totalBlobSize(url: String): Long =
+        blobKeys(url).sumOf { blobs[it]?.size ?: 0L }
+
+    private fun isBlobDone(url: String): Boolean {
+        val captures = blobKeys(url).mapNotNull { blobs[it] }
+        return captures.isNotEmpty() && captures.all { it.done }
+    }
+
     private fun publishMediaThrottled(tabId: Long) {
         if (tabId != activeId) return
-        blobs.forEach { (url, capture) ->
-            if (capture.tabId == tabId) addBlobMedia(tabId, url, capture.size)
+        blobs.keys.map { it.substringBeforeLast('|') }.distinct().forEach { url ->
+            addBlobMedia(tabId, url)
         }
         publishThrottled()
     }
@@ -558,13 +594,83 @@ class BrowserViewModel(app: Application) : AndroidViewModel(app) {
 
     private fun mediaSnapshot(tab: Tab): List<MediaItem> = synchronized(tab.media) {
         tab.media.values.map { item ->
-            if (item.isBlob) item.copy(size = blobs[item.url]?.size ?: item.size) else item
+            if (item.isBlob) item.copy(size = totalBlobSize(item.url).takeIf { it > 0 } ?: item.size) else item
         }.sortedByDescending {
             it.kind == MediaKind.STREAM || it.kind == MediaKind.VIDEO || it.kind == MediaKind.BLOB
         }
     }
 
     // ---------- Helpers ----------
+
+    /** Gabungkan track video/audio hasil tangkapan MSE jadi satu MP4 yang bisa diputar. */
+    private fun muxBlobCaptures(captures: List<BlobCapture>, item: MediaItem) {
+        val dest = File(blobDir(), "blob_final_${System.currentTimeMillis()}.mp4")
+        val ok = runCatching { muxTracks(captures.map { it.file }, dest) }.getOrDefault(false)
+        if (!ok || !dest.exists() || dest.length() == 0L) {
+            dest.delete()
+            val source = captures.firstOrNull { it.track == "video" } ?: captures.first()
+            runCatching { source.file.copyTo(dest, overwrite = true) }
+        }
+        if (dest.exists() && dest.length() > 0) {
+            repository.importLocalFile(dest, "${item.title}_${System.currentTimeMillis()}", "video/mp4")
+        }
+    }
+
+    private fun muxTracks(files: List<File>, dest: File): Boolean {
+        val muxer = MediaMuxer(dest.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
+        val sources = mutableListOf<Pair<MediaExtractor, Int>>()
+        var started = false
+        try {
+            for (file in files) {
+                val extractor = MediaExtractor()
+                if (runCatching { extractor.setDataSource(file.absolutePath) }.isFailure) {
+                    extractor.release()
+                    continue
+                }
+                var used = false
+                for (i in 0 until extractor.trackCount) {
+                    val format = extractor.getTrackFormat(i)
+                    val mime = format.getString(MediaFormat.KEY_MIME) ?: continue
+                    if (!mime.startsWith("video/") && !mime.startsWith("audio/")) continue
+                    extractor.selectTrack(i)
+                    val muxTrack = runCatching { muxer.addTrack(format) }.getOrNull() ?: continue
+                    sources += extractor to muxTrack
+                    used = true
+                }
+                if (!used) extractor.release()
+            }
+            if (sources.isEmpty()) return false
+            muxer.start()
+            started = true
+            val buffer = ByteBuffer.allocateDirect(4 * 1024 * 1024)
+            val info = MediaCodec.BufferInfo()
+            var written = 0L
+            for ((extractor, muxTrack) in sources) {
+                buffer.clear()
+                while (true) {
+                    val size = extractor.readSampleData(buffer, 0)
+                    if (size < 0) break
+                    info.offset = 0
+                    info.size = size
+                    info.presentationTimeUs = extractor.sampleTime
+                    info.flags = if (extractor.sampleFlags and MediaExtractor.SAMPLE_FLAG_SYNC != 0) {
+                        MediaCodec.BUFFER_FLAG_KEY_FRAME
+                    } else {
+                        0
+                    }
+                    muxer.writeSampleData(muxTrack, buffer, info)
+                    written += size
+                    buffer.clear()
+                    if (!extractor.advance()) break
+                }
+            }
+            return written > 0
+        } finally {
+            if (started) runCatching { muxer.stop() }
+            runCatching { muxer.release() }
+            sources.forEach { (extractor, _) -> runCatching { extractor.release() } }
+        }
+    }
 
     private fun blobDir(): File = File(context.cacheDir, "blobs").apply { mkdirs() }
 
@@ -631,14 +737,14 @@ class BrowserViewModel(app: Application) : AndroidViewModel(app) {
   var origAdd = MediaSource.prototype.addSourceBuffer;
   MediaSource.prototype.addSourceBuffer = function(mime) {
     var sb = origAdd.call(this, mime);
-    try { sb.__downBlob = msUrl.get(this) || ''; } catch(e) {}
+    try { sb.__downBlob = msUrl.get(this) || ''; sb.__downMime = mime || ''; } catch(e) {}
     return sb;
   };
   var origAppend = SourceBuffer.prototype.appendBuffer;
   SourceBuffer.prototype.appendBuffer = function(data) {
     try {
       if (this.__downBlob) {
-        if (data.byteLength <= 8388608) DownBridge.blobChunk(this.__downBlob, b64(data));
+        if (data.byteLength <= 8388608) DownBridge.blobChunk(this.__downBlob, b64(data), this.__downMime || '');
       }
     } catch(e) {}
     return origAppend.call(this, data);
@@ -688,8 +794,8 @@ class MediaBridge(private val viewModel: BrowserViewModel, private val tabId: Lo
     }
 
     @JavascriptInterface
-    fun blobChunk(url: String, data: String) {
-        viewModel.onBlobChunk(tabId, url, data)
+    fun blobChunk(url: String, data: String, mime: String) {
+        viewModel.onBlobChunk(tabId, url, data, mime)
     }
 
     @JavascriptInterface

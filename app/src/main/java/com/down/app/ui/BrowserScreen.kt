@@ -3,6 +3,13 @@ package com.down.app.ui
 import android.view.ViewGroup
 import android.webkit.WebView
 import androidx.activity.compose.BackHandler
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
@@ -16,29 +23,30 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Close
-import androidx.compose.material.icons.filled.Download
-import androidx.compose.material.icons.filled.History
-import androidx.compose.material.icons.filled.Image
-import androidx.compose.material.icons.filled.Language
-import androidx.compose.material.icons.filled.MoreVert
-import androidx.compose.material.icons.filled.PlayArrow
-import androidx.compose.material.icons.filled.Refresh
-import androidx.compose.material.icons.filled.Search
-import androidx.compose.material.icons.filled.Star
-import androidx.compose.material.icons.filled.StarBorder
-import androidx.compose.material.icons.filled.VisibilityOff
+import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.Download
+import androidx.compose.material.icons.rounded.History
+import androidx.compose.material.icons.rounded.Language
+import androidx.compose.material.icons.rounded.MoreVert
+import androidx.compose.material.icons.rounded.MusicNote
+import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Star
+import androidx.compose.material.icons.rounded.VisibilityOff
 import androidx.compose.material3.Badge
 import androidx.compose.material3.BadgedBox
 import androidx.compose.material3.Button
@@ -46,6 +54,8 @@ import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.ExtendedFloatingActionButton
+import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.FilledTonalIconButton
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -71,14 +81,17 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.text.TextRange
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.TextFieldValue
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
@@ -109,6 +122,7 @@ fun BrowserScreen(viewModel: BrowserViewModel) {
     var showBookmarks by remember { mutableStateOf(false) }
     var mediaFilter by remember { mutableStateOf<MediaKind?>(null) }
     var previewItem by remember { mutableStateOf<MediaItem?>(null) }
+    var addressFocused by remember { mutableStateOf(false) }
     val focusManager = LocalFocusManager.current
     val context = LocalContext.current
     val bookmarkFlow = remember { com.down.app.data.SettingsStore.get(context) }
@@ -130,92 +144,117 @@ fun BrowserScreen(viewModel: BrowserViewModel) {
                 BadgedBox(badge = {
                     if (ui.tabs.size > 1) Badge { Text("${ui.tabs.size}") }
                 }) {
-                    Icon(Icons.Default.Language, contentDescription = "Tab")
+                    Icon(Icons.Rounded.Language, contentDescription = "Tab")
                 }
             }
+            val pillBorder by animateColorAsState(
+                targetValue = if (addressFocused) MaterialTheme.colorScheme.primary
+                else MaterialTheme.colorScheme.surfaceVariant,
+                label = "address-bar-border",
+            )
             Surface(
-                shape = RoundedCornerShape(22.dp),
+                shape = RoundedCornerShape(24.dp),
                 color = MaterialTheme.colorScheme.surfaceVariant,
+                border = BorderStroke(1.5.dp, pillBorder),
                 modifier = Modifier.weight(1f),
             ) {
                 Row(
-                    Modifier.padding(horizontal = 12.dp),
+                    Modifier.padding(start = 12.dp, end = 4.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     if (ui.incognito) {
                         Icon(
-                            Icons.Default.VisibilityOff,
+                            Icons.Rounded.VisibilityOff,
                             contentDescription = "Incognito",
                             tint = MaterialTheme.colorScheme.primary,
-                            modifier = Modifier.width(18.dp),
+                            modifier = Modifier.size(18.dp),
                         )
                         Spacer(Modifier.width(6.dp))
                     }
-                    BasicTextField(
-                        value = urlField,
-                        onValueChange = { urlField = it },
-                        singleLine = true,
-                        textStyle = MaterialTheme.typography.bodyMedium.copy(
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        ),
-                        cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
-                        keyboardOptions = KeyboardOptions(
-                            keyboardType = KeyboardType.Uri,
-                            imeAction = ImeAction.Go,
-                        ),
-                        keyboardActions = KeyboardActions(onGo = {
-                            viewModel.loadUrl(urlField.text)
-                            focusManager.clearFocus()
-                        }),
-                        modifier = Modifier
+                    Box(
+                        Modifier
                             .weight(1f)
-                            .padding(vertical = 10.dp)
-                            .onFocusChanged { focus ->
-                                if (focus.isFocused) {
-                                    urlField = urlField.copy(
-                                        selection = TextRange(0, urlField.text.length),
-                                    )
-                                }
-                            },
-                    )
+                            .padding(vertical = 10.dp),
+                    ) {
+                        BasicTextField(
+                            value = urlField,
+                            onValueChange = { urlField = it },
+                            singleLine = true,
+                            textStyle = MaterialTheme.typography.bodyMedium.copy(
+                                color = MaterialTheme.colorScheme.onSurface,
+                            ),
+                            cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
+                            keyboardOptions = KeyboardOptions(
+                                keyboardType = KeyboardType.Uri,
+                                imeAction = ImeAction.Go,
+                            ),
+                            keyboardActions = KeyboardActions(onGo = {
+                                viewModel.loadUrl(urlField.text)
+                                focusManager.clearFocus()
+                            }),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .onFocusChanged { focus ->
+                                    addressFocused = focus.isFocused
+                                    if (focus.isFocused) {
+                                        urlField = urlField.copy(
+                                            selection = TextRange(0, urlField.text.length),
+                                        )
+                                    }
+                                },
+                        )
+                        if (urlField.text.isEmpty()) {
+                            Text(
+                                "Cari atau tempel link...",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f),
+                                maxLines = 1,
+                            )
+                        }
+                    }
                     if (urlField.text.isNotEmpty()) {
                         IconButton(
                             onClick = { urlField = TextFieldValue("") },
-                            modifier = Modifier.width(36.dp),
+                            modifier = Modifier.size(32.dp),
                         ) {
-                            Icon(Icons.Default.Close, contentDescription = "Hapus isi address bar")
+                            Icon(
+                                Icons.Rounded.Close,
+                                contentDescription = "Hapus isi address bar",
+                                modifier = Modifier.size(18.dp),
+                            )
                         }
                     }
                 }
             }
-            IconButton(onClick = { viewModel.loadUrl(urlField.text) }) {
-                Icon(Icons.Default.Search, contentDescription = "Buka")
-            }
             IconButton(onClick = { if (ui.loading) viewModel.stopLoading() else viewModel.reload() }) {
                 Icon(
-                    if (ui.loading) Icons.Default.Close else Icons.Default.Refresh,
-                    contentDescription = "Reload",
+                    if (ui.loading) Icons.Rounded.Close else Icons.Rounded.Refresh,
+                    contentDescription = if (ui.loading) "Stop" else "Reload",
                 )
             }
             Box {
                 IconButton(onClick = { showMenu = true }) {
-                    Icon(Icons.Default.MoreVert, contentDescription = "Menu")
+                    Icon(Icons.Rounded.MoreVert, contentDescription = "Menu")
                 }
                 DropdownMenu(expanded = showMenu, onDismissRequest = { showMenu = false }) {
                     DropdownMenuItem(
                         text = { Text("Tab baru") },
+                        leadingIcon = { Icon(Icons.Rounded.Add, contentDescription = null) },
                         onClick = { showMenu = false; viewModel.newTab(false) },
                     )
                     DropdownMenuItem(
                         text = { Text("Tab incognito") },
+                        leadingIcon = { Icon(Icons.Rounded.VisibilityOff, contentDescription = null) },
                         onClick = { showMenu = false; viewModel.newTab(true) },
                     )
                     DropdownMenuItem(
                         text = { Text("Riwayat") },
+                        leadingIcon = { Icon(Icons.Rounded.History, contentDescription = null) },
                         onClick = { showMenu = false; showHistory = true },
                     )
                     DropdownMenuItem(
                         text = { Text("Bookmark") },
+                        leadingIcon = { Icon(Icons.Rounded.Star, contentDescription = null) },
                         onClick = { showMenu = false; showBookmarks = true },
                     )
                     DropdownMenuItem(
@@ -238,7 +277,10 @@ fun BrowserScreen(viewModel: BrowserViewModel) {
         if (ui.loading) {
             LinearProgressIndicator(
                 progress = { ui.progress / 100f },
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(3.dp),
+                trackColor = MaterialTheme.colorScheme.surfaceVariant,
             )
         }
 
@@ -255,14 +297,14 @@ fun BrowserScreen(viewModel: BrowserViewModel) {
                     )
                 }
             }
-            if (ui.media.isNotEmpty()) {
-                ExtendedFloatingActionButton(
+            Box(
+                Modifier
+                    .align(Alignment.BottomEnd)
+                    .padding(16.dp),
+            ) {
+                MediaFab(
+                    count = ui.media.size,
                     onClick = { showMedia = true },
-                    icon = { Icon(Icons.Default.Download, contentDescription = null) },
-                    text = { Text("${ui.media.size} media") },
-                    modifier = Modifier
-                        .align(Alignment.BottomEnd)
-                        .padding(16.dp),
                 )
             }
         }
@@ -278,47 +320,89 @@ fun BrowserScreen(viewModel: BrowserViewModel) {
             ) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Text(
-                        "Tab",
+                        "Tab terbuka",
                         style = MaterialTheme.typography.titleMedium,
                         modifier = Modifier.weight(1f),
                     )
-                    TextButton(onClick = { showTabs = false; viewModel.newTab(false) }) {
+                    Text(
+                        "${ui.tabs.size} tab",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                Spacer(Modifier.height(12.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    FilledTonalButton(
+                        onClick = { showTabs = false; viewModel.newTab(false) },
+                        modifier = Modifier.weight(1f),
+                    ) {
+                        Icon(Icons.Rounded.Add, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(6.dp))
                         Text("Tab baru")
                     }
-                    TextButton(onClick = { showTabs = false; viewModel.newTab(true) }) {
+                    FilledTonalButton(
+                        onClick = { showTabs = false; viewModel.newTab(true) },
+                        modifier = Modifier.weight(1f),
+                    ) {
+                        Icon(
+                            Icons.Rounded.VisibilityOff,
+                            contentDescription = null,
+                            modifier = Modifier.size(18.dp),
+                        )
+                        Spacer(Modifier.width(6.dp))
                         Text("Incognito")
                     }
                 }
-                LazyColumn(Modifier.heightIn(max = 420.dp)) {
+                Spacer(Modifier.height(12.dp))
+                LazyColumn(
+                    Modifier.heightIn(max = 420.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
                     items(ui.tabs, key = { it.id }) { tab ->
-                        ListItem(
-                            headlineContent = {
-                                Text(
-                                    tab.title.ifBlank { "Tab baru" },
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
+                        val active = tab.id == ui.activeTabId
+                        Surface(
+                            shape = MaterialTheme.shapes.medium,
+                            color = if (active) MaterialTheme.colorScheme.primaryContainer
+                            else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable {
+                                    viewModel.selectTab(tab.id)
+                                    showTabs = false
+                                },
+                        ) {
+                            Row(
+                                Modifier.padding(start = 12.dp, end = 4.dp, top = 4.dp, bottom = 4.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Icon(
+                                    if (tab.incognito) Icons.Rounded.VisibilityOff else Icons.Rounded.Language,
+                                    contentDescription = if (tab.incognito) "Incognito" else null,
+                                    tint = if (active) MaterialTheme.colorScheme.onPrimaryContainer
+                                    else MaterialTheme.colorScheme.onSurfaceVariant,
                                 )
-                            },
-                            supportingContent = {
-                                Text(tab.url, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                            },
-                            leadingContent = {
-                                if (tab.incognito) {
-                                    Icon(Icons.Default.VisibilityOff, contentDescription = "Incognito")
-                                } else {
-                                    Icon(Icons.Default.Language, contentDescription = null)
+                                Spacer(Modifier.width(10.dp))
+                                Column(Modifier.weight(1f)) {
+                                    Text(
+                                        tab.title.ifBlank { "Tab baru" },
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        style = MaterialTheme.typography.titleSmall,
+                                        fontWeight = if (active) FontWeight.Bold else FontWeight.Medium,
+                                    )
+                                    Text(
+                                        tab.url,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
                                 }
-                            },
-                            trailingContent = {
                                 IconButton(onClick = { viewModel.closeTab(tab.id) }) {
-                                    Icon(Icons.Default.Close, contentDescription = "Tutup tab")
+                                    Icon(Icons.Rounded.Close, contentDescription = "Tutup tab")
                                 }
-                            },
-                            modifier = Modifier.clickable {
-                                viewModel.selectTab(tab.id)
-                                showTabs = false
-                            },
-                        )
+                            }
+                        }
                     }
                 }
             }
@@ -379,6 +463,24 @@ fun BrowserScreen(viewModel: BrowserViewModel) {
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
+private fun MediaFab(count: Int, onClick: () -> Unit) {
+    AnimatedVisibility(
+        visible = count > 0,
+        enter = fadeIn() + scaleIn(initialScale = 0.85f),
+        exit = fadeOut() + scaleOut(targetScale = 0.85f),
+    ) {
+        ExtendedFloatingActionButton(
+            onClick = onClick,
+            icon = { Icon(Icons.Rounded.Download, contentDescription = null) },
+            text = { Text("$count media") },
+            containerColor = MaterialTheme.colorScheme.primaryContainer,
+            contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
+        )
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
 private fun MediaSheet(
     media: List<MediaItem>,
     filter: MediaKind?,
@@ -397,16 +499,28 @@ private fun MediaSheet(
         ) {
             val filtered = if (filter == null) media else media.filter { it.kind == filter }
             Row(verticalAlignment = Alignment.CenterVertically) {
-                Text(
-                    "Media di halaman ini",
-                    style = MaterialTheme.typography.titleMedium,
-                    modifier = Modifier.weight(1f),
-                )
-                TextButton(onClick = { onDownloadAll(filtered) }, enabled = filtered.isNotEmpty()) {
+                Column(Modifier.weight(1f)) {
+                    Text(
+                        "Media di halaman ini",
+                        style = MaterialTheme.typography.titleMedium,
+                    )
+                    Text(
+                        "${media.size} ketemu • ketuk buat preview",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                FilledTonalButton(onClick = { onDownloadAll(filtered) }, enabled = filtered.isNotEmpty()) {
+                    Icon(
+                        Icons.Rounded.Download,
+                        contentDescription = null,
+                        modifier = Modifier.size(18.dp),
+                    )
+                    Spacer(Modifier.width(6.dp))
                     Text("Unduh semua")
                 }
             }
-            Spacer(Modifier.height(8.dp))
+            Spacer(Modifier.height(12.dp))
             Row(
                 Modifier.horizontalScroll(rememberScrollState()),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -429,13 +543,16 @@ private fun MediaSheet(
             }
             Spacer(Modifier.height(8.dp))
             if (filtered.isEmpty()) {
-                Text(
-                    "Belum ada media yang ketemu. Coba putar videonya dulu, nanti muncul di sini.",
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                EmptyHint(
+                    icon = Icons.Rounded.Language,
+                    title = "Belum ada media yang ketemu",
+                    subtitle = "Coba putar videonya dulu, nanti muncul di sini.",
                 )
             } else {
-                LazyColumn(Modifier.heightIn(max = 420.dp)) {
+                LazyColumn(
+                    Modifier.heightIn(max = 420.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
                     items(filtered, key = { it.url }) { item ->
                         MediaRow(item, onDownload, onPreview)
                     }
@@ -454,25 +571,33 @@ private fun MediaRow(
     Row(
         Modifier
             .fillMaxWidth()
+            .clip(MaterialTheme.shapes.medium)
             .clickable { onPreview(item) }
-            .padding(vertical = 6.dp),
+            .padding(horizontal = 8.dp, vertical = 8.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        if (item.kind == MediaKind.IMAGE) {
-            AsyncImage(
-                model = item.url,
-                contentDescription = null,
-                contentScale = ContentScale.Crop,
-                modifier = Modifier
-                    .size(40.dp)
-                    .clip(RoundedCornerShape(6.dp)),
-            )
-        } else {
-            Icon(
-                Icons.Default.PlayArrow,
-                contentDescription = null,
-                tint = MaterialTheme.colorScheme.primary,
-            )
+        Box(
+            Modifier
+                .size(44.dp)
+                .clip(RoundedCornerShape(12.dp))
+                .background(MaterialTheme.colorScheme.primaryContainer),
+            contentAlignment = Alignment.Center,
+        ) {
+            if (item.kind == MediaKind.IMAGE) {
+                AsyncImage(
+                    model = item.url,
+                    contentDescription = null,
+                    contentScale = ContentScale.Crop,
+                    modifier = Modifier.fillMaxSize(),
+                )
+            } else {
+                Icon(
+                    if (item.kind == MediaKind.AUDIO) Icons.Rounded.MusicNote
+                    else Icons.Rounded.PlayArrow,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.onPrimaryContainer,
+                )
+            }
         }
         Spacer(Modifier.width(12.dp))
         Column(Modifier.weight(1f)) {
@@ -498,11 +623,10 @@ private fun MediaRow(
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
         }
-        IconButton(onClick = { onDownload(item) }) {
-            Icon(Icons.Default.Download, contentDescription = "Unduh")
+        FilledTonalIconButton(onClick = { onDownload(item) }) {
+            Icon(Icons.Rounded.Download, contentDescription = "Unduh")
         }
     }
-    HorizontalDivider()
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -529,7 +653,11 @@ private fun HistorySheet(
                 TextButton(onClick = onClear) { Text("Hapus semua") }
             }
             if (entries.isEmpty()) {
-                Text("Belum ada riwayat.", color = MaterialTheme.colorScheme.onSurfaceVariant)
+                EmptyHint(
+                    icon = Icons.Rounded.History,
+                    title = "Belum ada riwayat",
+                    subtitle = "Situs yang kamu buka bakal muncul di sini.",
+                )
             } else {
                 LazyColumn(Modifier.heightIn(max = 420.dp)) {
                     items(entries, key = { it.url + it.timestamp }) { entry ->
@@ -541,7 +669,7 @@ private fun HistorySheet(
                                 Text(entry.url, maxLines = 1, overflow = TextOverflow.Ellipsis)
                             },
                             leadingContent = {
-                                Icon(Icons.Default.History, contentDescription = null)
+                                Icon(Icons.Rounded.History, contentDescription = null)
                             },
                             modifier = Modifier.clickable { onOpen(entry.url) },
                         )
@@ -569,7 +697,11 @@ private fun BookmarksSheet(
         ) {
             Text("Bookmark", style = MaterialTheme.typography.titleMedium)
             if (bookmarks.isEmpty()) {
-                Text("Belum ada bookmark.", color = MaterialTheme.colorScheme.onSurfaceVariant)
+                EmptyHint(
+                    icon = Icons.Rounded.Star,
+                    title = "Belum ada bookmark",
+                    subtitle = "Simpen situs favoritmu biar gampang dibuka lagi.",
+                )
             } else {
                 LazyColumn(Modifier.heightIn(max = 420.dp)) {
                     items(bookmarks, key = { it.url }) { bookmark ->
@@ -580,10 +712,10 @@ private fun BookmarksSheet(
                             supportingContent = {
                                 Text(bookmark.url, maxLines = 1, overflow = TextOverflow.Ellipsis)
                             },
-                            leadingContent = { Icon(Icons.Default.Star, contentDescription = null) },
+                            leadingContent = { Icon(Icons.Rounded.Star, contentDescription = null) },
                             trailingContent = {
                                 IconButton(onClick = { onRemove(bookmark.url) }) {
-                                    Icon(Icons.Default.Close, contentDescription = "Hapus bookmark")
+                                    Icon(Icons.Rounded.Close, contentDescription = "Hapus bookmark")
                                 }
                             },
                             modifier = Modifier.clickable { onOpen(bookmark.url) },
@@ -592,6 +724,39 @@ private fun BookmarksSheet(
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun EmptyHint(icon: ImageVector, title: String, subtitle: String) {
+    Column(
+        Modifier
+            .fillMaxWidth()
+            .padding(vertical = 28.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+    ) {
+        Box(
+            Modifier
+                .size(56.dp)
+                .clip(CircleShape)
+                .background(MaterialTheme.colorScheme.primaryContainer),
+            contentAlignment = Alignment.Center,
+        ) {
+            Icon(
+                icon,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.onPrimaryContainer,
+            )
+        }
+        Spacer(Modifier.height(12.dp))
+        Text(title, style = MaterialTheme.typography.titleSmall, textAlign = TextAlign.Center)
+        Spacer(Modifier.height(4.dp))
+        Text(
+            subtitle,
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            textAlign = TextAlign.Center,
+        )
     }
 }
 
@@ -611,18 +776,30 @@ private fun MediaPreviewDialog(
                 Row(
                     Modifier
                         .fillMaxWidth()
-                        .padding(8.dp),
+                        .padding(horizontal = 16.dp, vertical = 8.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Text(
-                        item.title,
-                        Modifier.weight(1f),
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        style = MaterialTheme.typography.titleSmall,
-                    )
+                    Column(Modifier.weight(1f)) {
+                        Text(
+                            item.title,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            style = MaterialTheme.typography.titleSmall,
+                        )
+                        Text(
+                            when (item.kind) {
+                                MediaKind.VIDEO -> "Video"
+                                MediaKind.STREAM -> "Streaming (HLS)"
+                                MediaKind.AUDIO -> "Audio"
+                                MediaKind.IMAGE -> "Gambar"
+                                MediaKind.BLOB -> "Stream (blob)"
+                            },
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
                     IconButton(onClick = onDismiss) {
-                        Icon(Icons.Default.Close, contentDescription = "Tutup")
+                        Icon(Icons.Rounded.Close, contentDescription = "Tutup")
                     }
                 }
                 Box(
@@ -653,9 +830,17 @@ private fun MediaPreviewDialog(
                     onClick = { onDownload(item) },
                     modifier = Modifier
                         .fillMaxWidth()
+                        .navigationBarsPadding()
                         .padding(16.dp),
+                    contentPadding = PaddingValues(vertical = 14.dp),
                 ) {
-                    Text("Unduh")
+                    Icon(
+                        Icons.Rounded.Download,
+                        contentDescription = null,
+                        modifier = Modifier.size(18.dp),
+                    )
+                    Spacer(Modifier.width(6.dp))
+                    Text("Unduh sekarang")
                 }
             }
         }

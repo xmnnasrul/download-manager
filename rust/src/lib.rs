@@ -41,7 +41,7 @@ fn guarded<T>(fallback: T, f: impl FnOnce() -> T) -> T {
 
 #[no_mangle]
 pub extern "system" fn Java_com_down_app_core_RustCore_nativeInit(
-    mut env: JNIEnv,
+    env: JNIEnv,
     _class: JClass,
     context: JObject,
 ) {
@@ -56,11 +56,21 @@ pub extern "system" fn Java_com_down_app_core_RustCore_nativeInit(
             let mut unowned = unsafe {
                 jni22::EnvUnowned::from_raw(raw_env as *mut jni22::sys::JNIEnv)
             };
-            unowned.with_env(|env22| -> Result<(), jni22::errors::Error> {
+            let outcome = unowned.with_env(|env22| -> Result<(), jni22::errors::Error> {
                 let context22 = unsafe { jni22::objects::JObject::from_raw(env22, raw_context) };
-                rustls_platform_verifier::android::init_with_env(env22, context22)?;
-                Ok(())
+                match rustls_platform_verifier::android::init_with_env(env22, context22) {
+                    Ok(()) => Ok(()),
+                    Err(err) => {
+                        // Simpan juga ke nativeLastError() biar kegagalan init nggak
+                        // hilang diam-diam dan muncul sebagai error membingungkan nanti.
+                        if let Ok(mut slot) = last_error().lock() {
+                            *slot = format!("Init TLS gagal: {err}");
+                        }
+                        Err(err)
+                    }
+                }
             });
+            outcome.resolve::<jni22::errors::LogErrorAndDefault>();
         }
         #[cfg(not(target_os = "android"))]
         {

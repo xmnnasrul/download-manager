@@ -1,0 +1,620 @@
+package com.down.app.browser
+
+import android.annotation.SuppressLint
+import android.app.Application
+import android.content.Context
+import android.graphics.Bitmap
+import android.net.Uri
+import android.os.Handler
+import android.os.Looper
+import android.os.SystemClock
+import android.util.Base64
+import android.view.ViewGroup
+import android.webkit.CookieManager
+import android.webkit.JavascriptInterface
+import android.webkit.WebChromeClient
+import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
+import android.webkit.WebSettings
+import android.webkit.WebView
+import android.webkit.WebViewClient
+import androidx.lifecycle.AndroidViewModel
+import com.down.app.core.RustCore
+import com.down.app.data.DownloadRepository
+import com.down.app.data.MediaItem
+import com.down.app.data.MediaKind
+import com.down.app.data.SettingsStore
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import java.io.ByteArrayInputStream
+import java.io.File
+import java.io.RandomAccessFile
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicInteger
+
+data class TabUi(
+    val id: Long,
+    val title: String,
+    val url: String,
+    val incognito: Boolean,
+    val mediaCount: Int,
+    val blocked: Int,
+)
+
+data class BrowserUi(
+    val tabs: List<TabUi> = emptyList(),
+    val activeTabId: Long = 0,
+    val activeUrl: String = "",
+    val activeTitle: String = "",
+    val incognito: Boolean = false,
+    val loading: Boolean = false,
+    val progress: Int = 0,
+    val canGoBack: Boolean = false,
+    val canGoForward: Boolean = false,
+    val media: List<MediaItem> = emptyList(),
+    val blocked: Int = 0,
+    val bookmarked: Boolean = false,
+    val whitelisted: Boolean = false,
+)
+
+class BrowserViewModel(app: Application) : AndroidViewModel(app) {
+
+    class Tab(val id: Long, val incognito: Boolean) {
+        var webView: WebView? = null
+
+        @Volatile
+        var title: String = "Tab baru"
+
+        @Volatile
+        var url: String = ""
+
+        val media = LinkedHashMap<String, MediaItem>()
+        val blocked = AtomicInteger(0)
+    }
+
+    private data class BlobCapture(
+        val file: File,
+        val pageUrl: String,
+        val tabId: Long,
+        @Volatile var size: Long = 0,
+        @Volatile var done: Boolean = false,
+    )
+
+    private val context: Context = app.applicationContext
+    private val store = SettingsStore.get(context)
+    private val repository = DownloadRepository.get(context)
+    private val main = Handler(Looper.getMainLooper())
+    private val blobExecutor = Executors.newSingleThreadExecutor()
+
+    private val tabs = LinkedHashMap<Long, Tab>()
+    private var nextTabId = 1L
+    private var activeId = 0L
+
+    private val blobs = ConcurrentHashMap<String, BlobCapture>()
+    private val pendingBlobs = ConcurrentHashMap<String, String>()
+
+    private val _ui = MutableStateFlow(BrowserUi())
+    val ui: StateFlow<BrowserUi> = _ui.asStateFlow()
+
+    private var lastPublish = 0L
+
+    init {
+        newTab(incognito = false, url = HOME_URL)
+    }
+
+    // ---------- Tab management ----------
+
+    fun newTab(incognito: Boolean = false, url: String? = null): Long {
+        val tab = Tab(nextTabId++, incognito)
+        tabs[tab.id] = tab
+        activeId = tab.id
+        val webView = createWebView(tab)
+        tab.webView = webView
+        webView.loadUrl(url ?: HOME_URL)
+        publish()
+        return tab.id
+    }
+
+    fun closeTab(id: Long) {
+        val tab = tabs.remove(id) ?: return
+        tab.webView?.apply {
+            stopLoading()
+            loadUrl("about:blank")
+            removeAllViews()
+            destroy()
+        }
+        tab.webView = null
+        clearBlobsForTab(id)
+        if (tabs.isEmpty()) {
+            newTab()
+            return
+        }
+        if (activeId == id) activeId = tabs.keys.last()
+        if (tab.incognito && tabs.values.none { it.incognito }) {
+            CookieManager.getInstance().removeSessionCookies(null)
+        }
+        publish()
+    }
+
+    fun selectTab(id: Long) {
+        if (tabs.containsKey(id)) {
+            activeId = id
+            publish()
+        }
+    }
+
+    fun webViewFor(id: Long): WebView? = tabs[id]?.webView
+
+    fun clearIncognitoData() {
+        CookieManager.getInstance().removeSessionCookies(null)
+        CookieManager.getInstance().flush()
+    }
+
+    // ---------- Navigation ----------
+
+    fun loadUrl(input: String) {
+        val tab = tabs[activeId] ?: return
+        tab.webView?.loadUrl(normalizeUrl(input))
+    }
+
+    fun goBack() {
+        tabs[activeId]?.webView?.let { if (it.canGoBack()) it.goBack() }
+    }
+
+    fun goForward() {
+        tabs[activeId]?.webView?.let { if (it.canGoForward()) it.goForward() }
+    }
+
+    fun reload() {
+        tabs[activeId]?.webView?.reload()
+    }
+
+    fun stopLoading() {
+        tabs[activeId]?.webView?.stopLoading()
+    }
+
+    fun toggleAdblockForActiveSite() {
+        val host = runCatching { Uri.parse(tabs[activeId]?.url ?: "").host }.getOrNull() ?: return
+        store.setWhitelisted(host, !store.isWhitelisted(host))
+        publish()
+    }
+
+    fun toggleBookmark() {
+        val tab = tabs[activeId] ?: return
+        if (!tab.url.startsWith("http")) return
+        store.toggleBookmark(tab.url, tab.title)
+        publish()
+    }
+
+    // ---------- Media ----------
+
+    fun downloadMedia(item: MediaItem) {
+        if (item.isBlob) {
+            val capture = blobs[item.url] ?: return
+            blobExecutor.execute {
+                val dest = File(blobDir(), "blob_final_${System.currentTimeMillis()}.mp4")
+                runCatching {
+                    capture.file.copyTo(dest, overwrite = true)
+                    repository.importLocalFile(
+                        dest,
+                        "${item.title}_${System.currentTimeMillis()}",
+                        "video/mp4",
+                    )
+                }
+            }
+        } else {
+            repository.enqueue(item)
+        }
+    }
+
+    // ---------- WebView setup ----------
+
+    @SuppressLint("SetJavaScriptEnabled")
+    private fun createWebView(tab: Tab): WebView {
+        val webView = WebView(context)
+        webView.layoutParams = ViewGroup.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT,
+            ViewGroup.LayoutParams.MATCH_PARENT,
+        )
+        webView.settings.apply {
+            javaScriptEnabled = true
+            domStorageEnabled = true
+            databaseEnabled = true
+            mediaPlaybackRequiresUserGesture = false
+            loadsImagesAutomatically = true
+            useWideViewPort = true
+            loadWithOverviewMode = true
+            javaScriptCanOpenWindowsAutomatically = true
+            setSupportMultipleWindows(false)
+            mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
+            val customUserAgent = store.userAgent
+            if (customUserAgent.isNotBlank()) userAgentString = customUserAgent
+        }
+        if (tab.incognito) {
+            webView.settings.cacheMode = WebSettings.LOAD_NO_CACHE
+            @Suppress("DEPRECATION")
+            webView.settings.saveFormData = false
+        }
+        CookieManager.getInstance().apply {
+            setAcceptCookie(true)
+            setAcceptThirdPartyCookies(webView, true)
+        }
+
+        webView.webViewClient = object : WebViewClient() {
+            override fun shouldInterceptRequest(
+                view: WebView,
+                request: WebResourceRequest,
+            ): WebResourceResponse? = intercept(tab, request)
+
+            override fun onPageStarted(view: WebView, url: String?, favicon: Bitmap?) {
+                if (url != null) tab.url = url
+                val current = _ui.value
+                _ui.value = current.copy(loading = true, progress = 0)
+            }
+
+            override fun onPageFinished(view: WebView, url: String?) {
+                if (url != null) tab.url = url
+                tab.title = view.title ?: tab.title
+                if (!tab.incognito && url != null) store.addHistory(url, view.title ?: url)
+                injectAfterLoad(tab, view, url ?: tab.url)
+                publish()
+            }
+        }
+
+        webView.webChromeClient = object : WebChromeClient() {
+            override fun onProgressChanged(view: WebView, newProgress: Int) {
+                if (tab.id == activeId) {
+                    _ui.value = _ui.value.copy(progress = newProgress, loading = newProgress < 100)
+                }
+            }
+
+            override fun onReceivedTitle(view: WebView, title: String?) {
+                if (!title.isNullOrBlank()) {
+                    tab.title = title
+                    publishThrottled()
+                }
+            }
+        }
+
+        webView.addJavascriptInterface(MediaBridge(this, tab.id), "DownBridge")
+        return webView
+    }
+
+    private fun intercept(tab: Tab, request: WebResourceRequest): WebResourceResponse? {
+        val url = request.url.toString()
+        val host = request.url.host ?: ""
+        val pageUrl = tab.url
+
+        if (store.adblockEnabled.value && !store.isWhitelisted(host)) {
+            val type = if (request.isForMainFrame) "document" else guessType(url)
+            val shouldBlock = try {
+                RustCore.nativeCheckAd(url, pageUrl, type)
+            } catch (_: Throwable) {
+                false
+            }
+            if (shouldBlock) {
+                tab.blocked.incrementAndGet()
+                main.post { store.addBlocked(1) }
+                publishThrottled()
+                return WebResourceResponse(
+                    "text/plain", "utf-8", ByteArrayInputStream(ByteArray(0))
+                )
+            }
+        }
+        sniff(tab, url, pageUrl)
+        return null
+    }
+
+    private fun sniff(tab: Tab, url: String, pageUrl: String) {
+        if (!url.startsWith("http") || url.length > 2048) return
+        val kind = kindFor(url) ?: return
+        synchronized(tab.media) {
+            if (tab.media.size >= 150 || tab.media.containsKey(url)) return
+            tab.media[url] = MediaItem(
+                url = url,
+                pageUrl = pageUrl,
+                kind = kind,
+                title = fileNameFromUrl(url),
+            )
+        }
+        publishThrottled()
+    }
+
+    private fun kindFor(url: String): MediaKind? {
+        val path = url.substringBefore('?').substringBefore('#').lowercase()
+        return when {
+            path.endsWith(".m3u8") || path.endsWith(".mpd") -> MediaKind.STREAM
+            path.endsWith(".mp4") || path.endsWith(".webm") || path.endsWith(".mkv") ||
+                path.endsWith(".m4v") || path.endsWith(".mov") -> MediaKind.VIDEO
+            path.endsWith(".m4a") || path.endsWith(".mp3") || path.endsWith(".aac") ||
+                path.endsWith(".ogg") -> MediaKind.AUDIO
+            path.endsWith(".jpg") || path.endsWith(".jpeg") || path.endsWith(".png") ||
+                path.endsWith(".gif") || path.endsWith(".webp") -> MediaKind.IMAGE
+            else -> null
+        }
+    }
+
+    private fun guessType(url: String): String {
+        val path = url.substringBefore('?').lowercase()
+        return when {
+            path.endsWith(".css") -> "stylesheet"
+            path.endsWith(".js") -> "script"
+            path.endsWith(".png") || path.endsWith(".jpg") || path.endsWith(".jpeg") ||
+                path.endsWith(".gif") || path.endsWith(".webp") || path.endsWith(".svg") -> "image"
+            path.endsWith(".mp4") || path.endsWith(".webm") || path.endsWith(".m3u8") ||
+                path.endsWith(".mpd") -> "media"
+            path.endsWith(".woff") || path.endsWith(".woff2") || path.endsWith(".ttf") -> "font"
+            else -> "other"
+        }
+    }
+
+    private fun injectAfterLoad(tab: Tab, view: WebView, url: String) {
+        if (!url.startsWith("http")) return
+        val css = try {
+            RustCore.nativeCosmeticCss(url)
+        } catch (_: Throwable) {
+            ""
+        }
+        if (css.isNotEmpty()) {
+            val escaped = css.replace("\\", "\\\\").replace("'", "\\'")
+            view.evaluateJavascript(
+                "(function(){var s=document.createElement('style');s.textContent='$escaped';" +
+                    "document.documentElement.appendChild(s);})()",
+                null,
+            )
+        }
+        val script = try {
+            RustCore.nativeCosmeticScript(url)
+        } catch (_: Throwable) {
+            ""
+        }
+        if (script.isNotEmpty()) view.evaluateJavascript(script, null)
+        view.evaluateJavascript(SNIFF_JS, null)
+    }
+
+    // ---------- JS bridge callbacks ----------
+
+    fun onJsMedia(tabId: Long, url: String, kind: String, pageUrl: String) {
+        val tab = tabs[tabId] ?: return
+        if (!url.startsWith("http") && !url.startsWith("blob")) return
+        val mediaKind = when (kind) {
+            "audio" -> MediaKind.AUDIO
+            "image" -> MediaKind.IMAGE
+            else -> MediaKind.VIDEO
+        }
+        synchronized(tab.media) {
+            if (tab.media.containsKey(url)) return
+            tab.media[url] = MediaItem(
+                url = url,
+                pageUrl = pageUrl,
+                kind = mediaKind,
+                title = fileNameFromUrl(url),
+            )
+        }
+        publishThrottled()
+    }
+
+    fun onBlobCreated(url: String, pageUrl: String) {
+        pendingBlobs[url] = pageUrl
+    }
+
+    fun onBlobChunk(tabId: Long, url: String, data: String) {
+        val capture = blobs[url] ?: synchronized(this) {
+            blobs[url] ?: run {
+                val pageUrl = pendingBlobs.remove(url) ?: ""
+                val file = File(blobDir(), "blob_${System.currentTimeMillis()}_${url.hashCode().toUInt()}.part")
+                BlobCapture(file, pageUrl, tabId).also { blobs[url] = it }
+            }
+        }
+        blobExecutor.execute {
+            try {
+                val bytes = Base64.decode(data, Base64.DEFAULT)
+                if (capture.size + bytes.size > MAX_BLOB) return@execute
+                RandomAccessFile(capture.file, "rw").use { raf ->
+                    raf.seek(capture.size)
+                    raf.write(bytes)
+                }
+                capture.size += bytes.size
+                publishMediaThrottled(tabId)
+            } catch (_: Throwable) {
+            }
+        }
+    }
+
+    fun onBlobEnded(url: String) {
+        blobs[url]?.done = true
+        publishMediaThrottled(blobs[url]?.tabId ?: activeId)
+    }
+
+    private fun addBlobMedia(tabId: Long, url: String, size: Long) {
+        val tab = tabs[tabId] ?: return
+        synchronized(tab.media) {
+            tab.media[url] = MediaItem(
+                url = url,
+                pageUrl = blobs[url]?.pageUrl ?: tab.url,
+                kind = MediaKind.BLOB,
+                title = "Video stream ${blobs[url]?.let { if (it.done) "(selesai)" else "(rekam)" } ?: ""}".trim(),
+                size = size,
+                isBlob = true,
+            )
+        }
+    }
+
+    private fun publishMediaThrottled(tabId: Long) {
+        if (tabId != activeId) return
+        blobs.forEach { (url, capture) ->
+            if (capture.tabId == tabId) addBlobMedia(tabId, url, capture.size)
+        }
+        publishThrottled()
+    }
+
+    // ---------- Publishing UI state ----------
+
+    private fun publishThrottled() {
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            val now = SystemClock.uptimeMillis()
+            if (now - lastPublish >= 250) {
+                lastPublish = now
+                publish()
+            }
+        } else {
+            main.post { publishThrottled() }
+        }
+    }
+
+    private fun publish() {
+        if (Looper.myLooper() != Looper.getMainLooper()) {
+            main.post { publish() }
+            return
+        }
+        val tab = tabs[activeId]
+        val current = _ui.value
+        val webView = tab?.webView
+        _ui.value = BrowserUi(
+            tabs = tabs.values.map {
+                TabUi(it.id, it.title, it.url, it.incognito, it.media.size, it.blocked.get())
+            },
+            activeTabId = activeId,
+            activeUrl = tab?.url ?: "",
+            activeTitle = tab?.title ?: "",
+            incognito = tab?.incognito ?: false,
+            loading = current.loading,
+            progress = current.progress,
+            canGoBack = webView?.canGoBack() ?: false,
+            canGoForward = webView?.canGoForward() ?: false,
+            media = tab?.let { mediaSnapshot(it) } ?: emptyList(),
+            blocked = tab?.blocked?.get() ?: 0,
+            bookmarked = tab?.url?.let { store.isBookmarked(it) } ?: false,
+            whitelisted = runCatching { Uri.parse(tab?.url ?: "").host }.getOrNull()
+                ?.let { store.isWhitelisted(it) } ?: false,
+        )
+    }
+
+    private fun mediaSnapshot(tab: Tab): List<MediaItem> = synchronized(tab.media) {
+        tab.media.values.map { item ->
+            if (item.isBlob) item.copy(size = blobs[item.url]?.size ?: item.size) else item
+        }.sortedByDescending {
+            it.kind == MediaKind.STREAM || it.kind == MediaKind.VIDEO || it.kind == MediaKind.BLOB
+        }
+    }
+
+    // ---------- Helpers ----------
+
+    private fun blobDir(): File = File(context.cacheDir, "blobs").apply { mkdirs() }
+
+    private fun clearBlobsForTab(tabId: Long) {
+        val keys = blobs.filterValues { it.tabId == tabId }.keys
+        keys.forEach { key ->
+            blobs.remove(key)?.file?.delete()
+        }
+    }
+
+    private fun normalizeUrl(input: String): String {
+        val text = input.trim()
+        if (text.isEmpty()) return HOME_URL
+        if (text.startsWith("http://") || text.startsWith("https://") ||
+            text.startsWith("file:") || text.startsWith("about:")
+        ) return text
+        return if (text.contains('.') && !text.contains(' ')) "https://$text"
+        else "https://www.google.com/search?q=${Uri.encode(text)}"
+    }
+
+    private fun fileNameFromUrl(url: String): String {
+        val seg = Uri.parse(url).lastPathSegment ?: return url.take(40)
+        return Uri.decode(seg).substringBefore('?').ifBlank { "media" }
+    }
+
+    override fun onCleared() {
+        tabs.values.forEach { tab ->
+            tab.webView?.apply {
+                stopLoading()
+                removeAllViews()
+                destroy()
+            }
+        }
+        tabs.clear()
+        blobExecutor.shutdown()
+        super.onCleared()
+    }
+
+    companion object {
+        const val HOME_URL = "https://www.google.com"
+        private const val MAX_BLOB = 300L * 1024 * 1024
+
+        private val SNIFF_JS = """
+(function(){
+  if (window.__downHooked) return; window.__downHooked = true;
+  function send(u, k) { try { DownBridge.mediaFound(u, k, location.href); } catch(e) {} }
+  function b64(buf) {
+    var bytes = new Uint8Array(buf), chunk = 0x8000, out = '';
+    for (var i = 0; i < bytes.length; i += chunk) {
+      out += String.fromCharCode.apply(null, bytes.subarray(i, i + chunk));
+    }
+    return btoa(out);
+  }
+  var msUrl = new WeakMap();
+  var origCreate = URL.createObjectURL;
+  URL.createObjectURL = function(obj) {
+    var u = origCreate.call(URL, obj);
+    try { if (obj instanceof MediaSource) msUrl.set(obj, u); DownBridge.blobCreated(u, location.href); } catch(e) {}
+    return u;
+  };
+  var origAdd = MediaSource.prototype.addSourceBuffer;
+  MediaSource.prototype.addSourceBuffer = function(mime) {
+    var sb = origAdd.call(this, mime);
+    try { sb.__downBlob = msUrl.get(this) || ''; } catch(e) {}
+    return sb;
+  };
+  var origAppend = SourceBuffer.prototype.appendBuffer;
+  SourceBuffer.prototype.appendBuffer = function(data) {
+    try {
+      if (this.__downBlob) {
+        if (data.byteLength <= 8388608) DownBridge.blobChunk(this.__downBlob, b64(data));
+      }
+    } catch(e) {}
+    return origAppend.call(this, data);
+  };
+  var origEnd = MediaSource.prototype.endOfStream;
+  MediaSource.prototype.endOfStream = function() {
+    try { var u = msUrl.get(this); if (u) DownBridge.blobEnded(u); } catch(e) {}
+    return origEnd.apply(this, arguments);
+  };
+  function scan() {
+    document.querySelectorAll('video,audio,source').forEach(function(el){
+      var u = el.currentSrc || el.src;
+      if (u) send(u, el.tagName === 'AUDIO' ? 'audio' : 'video');
+    });
+  }
+  setInterval(scan, 2000); scan();
+  var origPlay = HTMLMediaElement.prototype.play;
+  HTMLMediaElement.prototype.play = function() { scan(); return origPlay.apply(this, arguments); };
+})();
+"""
+    }
+}
+
+/** Objek yang diekspos ke JavaScript sebagai `DownBridge`. */
+class MediaBridge(private val viewModel: BrowserViewModel, private val tabId: Long) {
+
+    @JavascriptInterface
+    fun mediaFound(url: String, kind: String, pageUrl: String) {
+        viewModel.onJsMedia(tabId, url, kind, pageUrl)
+    }
+
+    @JavascriptInterface
+    fun blobCreated(url: String, pageUrl: String) {
+        viewModel.onBlobCreated(url, pageUrl)
+    }
+
+    @JavascriptInterface
+    fun blobChunk(url: String, data: String) {
+        viewModel.onBlobChunk(tabId, url, data)
+    }
+
+    @JavascriptInterface
+    fun blobEnded(url: String) {
+        viewModel.onBlobEnded(url)
+    }
+}

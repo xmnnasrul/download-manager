@@ -1,0 +1,195 @@
+package com.down.app.data
+
+import android.content.Context
+import android.content.SharedPreferences
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import org.json.JSONArray
+import org.json.JSONObject
+
+class SettingsStore private constructor(context: Context) {
+
+    private val prefs: SharedPreferences =
+        context.getSharedPreferences("down_settings", Context.MODE_PRIVATE)
+
+    private val _adblockEnabled = MutableStateFlow(prefs.getBoolean(KEY_ADBLOCK_ENABLED, true))
+    val adblockEnabled: StateFlow<Boolean> = _adblockEnabled.asStateFlow()
+
+    private val _whitelist = MutableStateFlow(prefs.getStringSet(KEY_WHITELIST, emptySet()) ?: emptySet())
+    val whitelist: StateFlow<Set<String>> = _whitelist.asStateFlow()
+
+    private val _filterUrls = MutableStateFlow(readList(KEY_FILTER_URLS).ifEmpty { DEFAULT_FILTER_URLS })
+    val filterUrls: StateFlow<List<String>> = _filterUrls.asStateFlow()
+
+    private val _lastFilterUpdate = MutableStateFlow(prefs.getLong(KEY_LAST_FILTER_UPDATE, 0L))
+    val lastFilterUpdate: StateFlow<Long> = _lastFilterUpdate.asStateFlow()
+
+    private val _ruleCount = MutableStateFlow(prefs.getInt(KEY_RULE_COUNT, 0))
+    val ruleCount: StateFlow<Int> = _ruleCount.asStateFlow()
+
+    private val _totalBlocked = MutableStateFlow(prefs.getLong(KEY_TOTAL_BLOCKED, 0L))
+    val totalBlocked: StateFlow<Long> = _totalBlocked.asStateFlow()
+
+    private val _history = MutableStateFlow(readHistory())
+    val history: StateFlow<List<HistoryEntry>> = _history.asStateFlow()
+
+    private val _bookmarks = MutableStateFlow(readBookmarks())
+    val bookmarks: StateFlow<List<Bookmark>> = _bookmarks.asStateFlow()
+
+    var userAgent: String
+        get() = prefs.getString(KEY_USER_AGENT, "") ?: ""
+        set(value) {
+            prefs.edit().putString(KEY_USER_AGENT, value).apply()
+        }
+
+    fun setAdblockEnabled(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_ADBLOCK_ENABLED, enabled).apply()
+        _adblockEnabled.value = enabled
+    }
+
+    fun setWhitelisted(host: String, whitelisted: Boolean) {
+        val next = _whitelist.value.toMutableSet().apply {
+            if (whitelisted) add(host) else remove(host)
+        }
+        prefs.edit().putStringSet(KEY_WHITELIST, next).apply()
+        _whitelist.value = next
+    }
+
+    fun isWhitelisted(host: String): Boolean = _whitelist.value.contains(host)
+
+    fun addFilterUrl(url: String) {
+        val clean = url.trim()
+        if (clean.isEmpty() || _filterUrls.value.contains(clean)) return
+        val next = _filterUrls.value + clean
+        prefs.edit().putString(KEY_FILTER_URLS, next.joinToString("\n")).apply()
+        _filterUrls.value = next
+    }
+
+    fun removeFilterUrl(url: String) {
+        val next = _filterUrls.value - url
+        prefs.edit().putString(KEY_FILTER_URLS, next.joinToString("\n")).apply()
+        _filterUrls.value = next
+    }
+
+    fun markFilterUpdated(ruleCount: Int) {
+        val now = System.currentTimeMillis()
+        prefs.edit().putLong(KEY_LAST_FILTER_UPDATE, now).putInt(KEY_RULE_COUNT, ruleCount).apply()
+        _lastFilterUpdate.value = now
+        _ruleCount.value = ruleCount
+    }
+
+    fun setRuleCount(ruleCount: Int) {
+        prefs.edit().putInt(KEY_RULE_COUNT, ruleCount).apply()
+        _ruleCount.value = ruleCount
+    }
+
+    fun addBlocked(count: Int) {
+        val next = _totalBlocked.value + count
+        prefs.edit().putLong(KEY_TOTAL_BLOCKED, next).apply()
+        _totalBlocked.value = next
+    }
+
+    fun addHistory(url: String, title: String) {
+        if (!url.startsWith("http")) return
+        val entry = HistoryEntry(url, title.ifBlank { url }, System.currentTimeMillis())
+        val next = (listOf(entry) + _history.value.filterNot { it.url == url }).take(300)
+        _history.value = next
+        persistHistory(next)
+    }
+
+    fun clearHistory() {
+        _history.value = emptyList()
+        persistHistory(emptyList())
+    }
+
+    fun toggleBookmark(url: String, title: String): Boolean {
+        val existing = _bookmarks.value.firstOrNull { it.url == url }
+        val next = if (existing != null) {
+            _bookmarks.value - existing
+        } else {
+            _bookmarks.value + Bookmark(url, title.ifBlank { url })
+        }
+        _bookmarks.value = next
+        persistBookmarks(next)
+        return existing == null
+    }
+
+    fun removeBookmark(url: String) {
+        val next = _bookmarks.value.filterNot { it.url == url }
+        _bookmarks.value = next
+        persistBookmarks(next)
+    }
+
+    fun clearBookmarks() {
+        _bookmarks.value = emptyList()
+        persistBookmarks(emptyList())
+    }
+
+    fun isBookmarked(url: String): Boolean = _bookmarks.value.any { it.url == url }
+
+    private fun readList(key: String): List<String> =
+        prefs.getString(key, null)?.split('\n')?.filter { it.isNotBlank() } ?: emptyList()
+
+    private fun readHistory(): List<HistoryEntry> {
+        val raw = prefs.getString(KEY_HISTORY, null) ?: return emptyList()
+        return runCatching {
+            val arr = JSONArray(raw)
+            (0 until arr.length()).map { i ->
+                val o = arr.getJSONObject(i)
+                HistoryEntry(o.getString("url"), o.getString("title"), o.getLong("time"))
+            }
+        }.getOrDefault(emptyList())
+    }
+
+    private fun persistHistory(list: List<HistoryEntry>) {
+        val arr = JSONArray()
+        list.forEach { e ->
+            arr.put(JSONObject().put("url", e.url).put("title", e.title).put("time", e.timestamp))
+        }
+        prefs.edit().putString(KEY_HISTORY, arr.toString()).apply()
+    }
+
+    private fun readBookmarks(): List<Bookmark> {
+        val raw = prefs.getString(KEY_BOOKMARKS, null) ?: return emptyList()
+        return runCatching {
+            val arr = JSONArray(raw)
+            (0 until arr.length()).map { i ->
+                val o = arr.getJSONObject(i)
+                Bookmark(o.getString("url"), o.getString("title"))
+            }
+        }.getOrDefault(emptyList())
+    }
+
+    private fun persistBookmarks(list: List<Bookmark>) {
+        val arr = JSONArray()
+        list.forEach { b -> arr.put(JSONObject().put("url", b.url).put("title", b.title)) }
+        prefs.edit().putString(KEY_BOOKMARKS, arr.toString()).apply()
+    }
+
+    companion object {
+        val DEFAULT_FILTER_URLS = listOf(
+            "https://easylist.to/easylist/easylist.txt",
+            "https://easylist.to/easylist/easyprivacy.txt",
+            "https://raw.githubusercontent.com/ABPindo/indonesianadblockrules/master/subscriptions/abpindo.txt",
+        )
+
+        private const val KEY_ADBLOCK_ENABLED = "adblock_enabled"
+        private const val KEY_WHITELIST = "whitelist"
+        private const val KEY_FILTER_URLS = "filter_urls"
+        private const val KEY_LAST_FILTER_UPDATE = "last_filter_update"
+        private const val KEY_RULE_COUNT = "rule_count"
+        private const val KEY_TOTAL_BLOCKED = "total_blocked"
+        private const val KEY_HISTORY = "history"
+        private const val KEY_BOOKMARKS = "bookmarks"
+        private const val KEY_USER_AGENT = "user_agent"
+
+        @Volatile
+        private var instance: SettingsStore? = null
+
+        fun get(context: Context): SettingsStore =
+            instance ?: synchronized(this) {
+                instance ?: SettingsStore(context.applicationContext).also { instance = it }
+            }
+    }
+}

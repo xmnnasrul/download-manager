@@ -1,0 +1,23 @@
+[package]
+name = "down_core"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+name = "down_core"
+crate-type = ["cdylib"]
+
+[dependencies]
+jni = "0.21"
+jni22 = { package = "jni", version = "0.22" }
+rustls-platform-verifier = "0.7"
+adblock = "0.13.7"
+reqwest = { version = "0.13", default-features = false, features = ["blocking", "rustls"] }
+url = "2"
+aes = "0.8"
+cbc = "0.1"
+
+[profile.release]
+lto = true
+opt-level = "z"
+strip = "symbols"

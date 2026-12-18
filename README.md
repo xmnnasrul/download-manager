@@ -73,4 +73,11 @@ Build release (ditandatangani debug key untuk sekarang):
 
 ## Lisensi
 
-Belum ditentukan.
+MIT - lihat file `LICENSE`.
+
+## Signing
+
+Release ditandatangani otomatis kalau `keystore.properties` ada di root project
+(contoh isinya: `storeFile`, `storePassword`, `keyAlias`, `keyPassword`).
+Kalau tidak ada, build release jatuh ke debug key. File keystore dan properties-nya
+sudah masuk `.gitignore` - simpan baik-baik, tanpa itu update APK tidak bisa ditimpa.

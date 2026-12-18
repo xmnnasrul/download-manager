@@ -13,6 +13,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material3.Button
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -32,6 +33,10 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import android.content.Context
+import android.content.Intent
 import com.down.app.data.FilterListManager
 import com.down.app.data.SettingsStore
 import java.text.SimpleDateFormat
@@ -54,9 +59,34 @@ fun SettingsScreen() {
     val bookmarks by store.bookmarks.collectAsState()
     val updating by filters.updating.collectAsState()
     val status by filters.status.collectAsState()
+    val searchEngine by store.searchEngine.collectAsState()
+    val wifiOnly by store.wifiOnly.collectAsState()
 
     var newFilter by remember { mutableStateOf("") }
+    var uaDraft by remember { mutableStateOf(store.userAgent) }
+    var feedback by remember { mutableStateOf<String?>(null) }
     val dateFormat = remember { SimpleDateFormat("dd MMM yyyy HH:mm", Locale("id", "ID")) }
+
+    val importBookmarksLauncher =
+        rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+            if (uri != null) {
+                val text = runCatching {
+                    context.contentResolver.openInputStream(uri)?.bufferedReader()?.use { it.readText() }
+                }.getOrNull().orEmpty()
+                val count = store.importBookmarks(text)
+                feedback = if (count > 0) "$count bookmark diimpor" else "File bookmark nggak kebaca"
+            }
+        }
+    val importFiltersLauncher =
+        rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+            if (uri != null) {
+                val text = runCatching {
+                    context.contentResolver.openInputStream(uri)?.bufferedReader()?.use { it.readText() }
+                }.getOrNull().orEmpty()
+                store.importFilterUrls(text)
+                feedback = "Filter list diimpor, jangan lupa update"
+            }
+        }
 
     Column(
         Modifier
@@ -152,6 +182,49 @@ fun SettingsScreen() {
 
         HorizontalDivider(Modifier.padding(vertical = 8.dp))
         SectionTitle("Browser")
+
+        Text("Mesin pencari", style = MaterialTheme.typography.titleSmall)
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            listOf("google" to "Google", "duckduckgo" to "DuckDuckGo", "bing" to "Bing")
+                .forEach { (id, label) ->
+                    FilterChip(
+                        selected = searchEngine == id,
+                        onClick = { store.setSearchEngine(id) },
+                        label = { Text(label) },
+                    )
+                }
+        }
+
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Column(Modifier.weight(1f)) {
+                Text("Unduh cuma via Wi-Fi")
+                Text(
+                    "Unduhan nunggu sampai koneksi Wi-Fi",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+            Switch(checked = wifiOnly, onCheckedChange = { store.setWifiOnly(it) })
+        }
+
+        Text("User agent", style = MaterialTheme.typography.titleSmall)
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            OutlinedTextField(
+                value = uaDraft,
+                onValueChange = { uaDraft = it },
+                singleLine = true,
+                placeholder = { Text("Kosongkan buat default") },
+                modifier = Modifier.weight(1f),
+            )
+            Spacer(Modifier.width(8.dp))
+            Button(onClick = {
+                store.userAgent = uaDraft.trim()
+                feedback = "User agent disimpan"
+            }) {
+                Text("Simpan")
+            }
+        }
+
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             OutlinedButton(onClick = { store.clearHistory() }) {
                 Text("Hapus riwayat (${history.size})")
@@ -159,6 +232,31 @@ fun SettingsScreen() {
             OutlinedButton(onClick = { store.clearBookmarks() }) {
                 Text("Hapus bookmark (${bookmarks.size})")
             }
+        }
+
+        Text("Impor / ekspor", style = MaterialTheme.typography.titleSmall)
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            OutlinedButton(
+                onClick = {
+                    shareText(context, store.exportBookmarks(), "Ekspor bookmark")
+                },
+            ) { Text("Ekspor bookmark") }
+            OutlinedButton(onClick = { importBookmarksLauncher.launch(arrayOf("*/*")) }) {
+                Text("Impor bookmark")
+            }
+        }
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            OutlinedButton(
+                onClick = {
+                    shareText(context, store.exportFilterUrls(), "Ekspor filter list")
+                },
+            ) { Text("Ekspor filter") }
+            OutlinedButton(onClick = { importFiltersLauncher.launch(arrayOf("*/*")) }) {
+                Text("Impor filter")
+            }
+        }
+        feedback?.let {
+            Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.primary)
         }
 
         HorizontalDivider(Modifier.padding(vertical = 8.dp))
@@ -187,4 +285,12 @@ private fun SectionTitle(text: String) {
         style = MaterialTheme.typography.titleMedium,
         color = MaterialTheme.colorScheme.primary,
     )
+}
+
+private fun shareText(context: Context, text: String, title: String) {
+    val intent = Intent(Intent.ACTION_SEND).apply {
+        type = "text/plain"
+        putExtra(Intent.EXTRA_TEXT, text)
+    }
+    runCatching { context.startActivity(Intent.createChooser(intent, title)) }
 }

@@ -1,6 +1,7 @@
 use std::collections::HashMap;
-use std::fs::File;
+use std::fs::{File, OpenOptions};
 use std::io::Write;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
@@ -32,6 +33,8 @@ pub struct HlsHandle {
     written: u64,
     key_cache: HashMap<String, Vec<u8>>,
     is_fmp4: bool,
+    playlist_url: String,
+    progress_file: PathBuf,
 }
 
 static HANDLES: OnceLock<Mutex<HashMap<i64, HlsHandle>>> = OnceLock::new();
@@ -221,25 +224,47 @@ pub fn create(playlist_url: &str, out_path: &str, ua: &str, referer: &str) -> Re
         return Err("Playlist kosong".into());
     }
 
-    let mut out = File::create(out_path).map_err(|e| e.to_string())?;
+    let progress_file = PathBuf::from(format!("{}.progress", out_path));
+    let mut start_idx = 0usize;
     let mut written = 0u64;
+    let mut out = if std::path::Path::new(out_path).exists() {
+        let saved = std::fs::read_to_string(&progress_file).unwrap_or_default();
+        let mut lines = saved.lines();
+        let saved_url = lines.next().unwrap_or("");
+        let saved_idx: usize = lines.next().and_then(|v| v.parse().ok()).unwrap_or(0);
+        if saved_url == playlist_url && saved_idx > 0 && saved_idx < playlist.segments.len() {
+            written = std::fs::metadata(out_path).map(|m| m.len()).unwrap_or(0);
+            start_idx = saved_idx;
+            OpenOptions::new()
+                .append(true)
+                .open(out_path)
+                .map_err(|e| e.to_string())?
+        } else {
+            let _ = std::fs::remove_file(&progress_file);
+            File::create(out_path).map_err(|e| e.to_string())?
+        }
+    } else {
+        File::create(out_path).map_err(|e| e.to_string())?
+    };
     let mut key_cache = HashMap::new();
     let is_fmp4 = playlist.map_url.is_some();
 
-    if let Some(map) = &playlist.map_url {
-        let mut data = fetch_bytes(&client, map)?;
-        if let Some(key) = &playlist.map_key {
-            let key_bytes = fetch_bytes(&client, &key.uri)?;
-            if key_bytes.len() == 16 {
-                let iv = key.iv.unwrap_or([0u8; 16]);
-                if let Ok(pt) = decrypt(&data, &key_bytes, iv) {
-                    data = pt;
+    if start_idx == 0 {
+        if let Some(map) = &playlist.map_url {
+            let mut data = fetch_bytes(&client, map)?;
+            if let Some(key) = &playlist.map_key {
+                let key_bytes = fetch_bytes(&client, &key.uri)?;
+                if key_bytes.len() == 16 {
+                    let iv = key.iv.unwrap_or([0u8; 16]);
+                    if let Ok(pt) = decrypt(&data, &key_bytes, iv) {
+                        data = pt;
+                    }
                 }
+                key_cache.insert(key.uri.clone(), key_bytes);
             }
-            key_cache.insert(key.uri.clone(), key_bytes);
+            out.write_all(&data).map_err(|e| e.to_string())?;
+            written += data.len() as u64;
         }
-        out.write_all(&data).map_err(|e| e.to_string())?;
-        written += data.len() as u64;
     }
 
     let id = NEXT_ID.fetch_add(1, Ordering::SeqCst);
@@ -248,11 +273,13 @@ pub fn create(playlist_url: &str, out_path: &str, ua: &str, referer: &str) -> Re
         HlsHandle {
             client,
             segments: playlist.segments,
-            idx: 0,
+            idx: start_idx,
             out,
             written,
             key_cache,
             is_fmp4,
+            playlist_url: playlist_url.to_string(),
+            progress_file,
         },
     );
     Ok(id)
@@ -310,6 +337,7 @@ pub fn next(handle: i64) -> i64 {
     }
     h.written += data.len() as u64;
     h.idx += 1;
+    let _ = std::fs::write(&h.progress_file, format!("{}\n{}", h.playlist_url, h.idx));
     data.len() as i64
 }
 
@@ -331,7 +359,120 @@ pub fn progress(handle: i64) -> i64 {
 pub fn close(handle: i64) -> i64 {
     let mut map = handles().lock().unwrap();
     match map.remove(&handle) {
-        Some(h) => h.written as i64,
+        Some(h) => {
+            if h.idx >= h.segments.len() {
+                let _ = std::fs::remove_file(&h.progress_file);
+            }
+            h.written as i64
+        }
         None => -1,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn base() -> Url {
+        Url::parse("https://example.com/path/master.m3u8").unwrap()
+    }
+
+    #[test]
+    fn parses_media_playlist_with_sequence() {
+        let text = "#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:10\n#EXTINF:4,\nseg0.ts\n#EXTINF:4,\nseg1.ts\n#EXT-X-ENDLIST\n";
+        let playlist = parse(text, &base());
+        assert_eq!(playlist.segments.len(), 2);
+        assert_eq!(playlist.segments[0].url, "https://example.com/path/seg0.ts");
+        assert_eq!(playlist.segments[0].seq, 10);
+        assert_eq!(playlist.segments[1].seq, 11);
+        assert!(playlist.map_url.is_none());
+    }
+
+    #[test]
+    fn parses_key_map_and_iv() {
+        let text = "#EXTM3U\n#EXT-X-KEY:METHOD=AES-128,URI=\"key.bin\",IV=0x000102030405060708090a0b0c0d0e0f\n#EXT-X-MAP:URI=\"init.mp4\"\n#EXTINF:4,\nseg0.m4s\n";
+        let playlist = parse(text, &base());
+        let key = playlist.segments[0].key.as_ref().unwrap();
+        assert_eq!(key.uri, "https://example.com/path/key.bin");
+        let iv = key.iv.unwrap();
+        assert_eq!(iv[0], 0);
+        assert_eq!(iv[15], 15);
+        assert_eq!(
+            playlist.map_url.unwrap(),
+            "https://example.com/path/init.mp4"
+        );
+    }
+
+    #[test]
+    fn key_none_resets() {
+        let text = "#EXTM3U\n#EXT-X-KEY:METHOD=AES-128,URI=\"k\"\n#EXTINF:4,\na.ts\n#EXT-X-KEY:METHOD=NONE\n#EXTINF:4,\nb.ts\n";
+        let playlist = parse(text, &base());
+        assert!(playlist.segments[0].key.is_some());
+        assert!(playlist.segments[1].key.is_none());
+    }
+
+    #[test]
+    fn parses_attributes_with_commas_in_quotes() {
+        let value = r#"METHOD=AES-128,URI="https://x/y?a=1,2",IV=0xAA"#;
+        assert_eq!(attr(value, "URI").unwrap(), "https://x/y?a=1,2");
+        assert_eq!(attr(value, "METHOD").unwrap(), "AES-128");
+        assert_eq!(attr(value, "IV").unwrap(), "0xAA");
+        assert_eq!(attr(value, "NOPE"), None);
+    }
+
+    #[test]
+    fn seq_iv_is_big_endian() {
+        let iv = seq_iv(258);
+        assert_eq!(&iv[..14], &[0u8; 14]);
+        assert_eq!(&iv[14..], &258u16.to_be_bytes());
+    }
+
+    #[test]
+    fn picks_highest_bandwidth_variant() {
+        let text = "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1000000,RESOLUTION=640x360\nlow.m3u8\n#EXT-X-STREAM-INF:BANDWIDTH=5000000,RESOLUTION=1920x1080\nhigh.m3u8\n";
+        assert_eq!(
+            pick_variant(text, &base()).unwrap(),
+            "https://example.com/path/high.m3u8"
+        );
+    }
+
+    #[test]
+    fn parses_iv_hex() {
+        assert_eq!(parse_iv("0x000102030405060708090a0b0c0d0e0f").unwrap()[1], 1);
+        assert!(parse_iv("0xZZ").is_none());
+    }
+
+    #[test]
+    fn hls_resume_does_not_duplicate_segments() {
+        let seg = |b: u8| vec![b; 1000];
+        let playlist = "#EXTM3U\n#EXTINF:1,\nseg0.ts\n#EXTINF:1,\nseg1.ts\n#EXTINF:1,\nseg2.ts\n";
+        let addr = crate::test_util::serve(vec![
+            ("/list.m3u8".to_string(), playlist.as_bytes().to_vec()),
+            ("/seg0.ts".to_string(), seg(1)),
+            ("/seg1.ts".to_string(), seg(2)),
+            ("/seg2.ts".to_string(), seg(3)),
+        ]);
+        let dir = std::env::temp_dir().join(format!("hls_test_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("out.ts");
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(format!("{}.progress", path.display()));
+
+        let url = format!("http://{}/list.m3u8", addr);
+        // Mulai, selesaikan satu segmen, lalu pause.
+        let handle = create(&url, path.to_str().unwrap(), "down-test", "").unwrap();
+        assert!(next(handle) > 0);
+        close(handle);
+
+        // Lanjut lagi: harus mulai dari segmen kedua, bukan mengulang dari awal.
+        let handle = create(&url, path.to_str().unwrap(), "down-test", "").unwrap();
+        while next(handle) > 0 {}
+        close(handle);
+
+        let result = std::fs::read(&path).unwrap();
+        assert_eq!(result.len(), 3000);
+        assert_eq!(&result[..1000], &seg(1)[..]);
+        assert_eq!(&result[1000..2000], &seg(2)[..]);
+        assert_eq!(&result[2000..], &seg(3)[..]);
     }
 }

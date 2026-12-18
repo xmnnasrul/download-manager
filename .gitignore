@@ -6,3 +6,6 @@ local.properties
 .DS_Store
 rust/target/
 app/release/
+keystore/
+keystore.properties
+*.jks

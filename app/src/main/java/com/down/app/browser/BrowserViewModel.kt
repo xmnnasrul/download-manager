@@ -19,6 +19,8 @@ import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import androidx.lifecycle.AndroidViewModel
+import androidx.webkit.WebViewCompat
+import androidx.webkit.WebViewFeature
 import com.down.app.core.RustCore
 import com.down.app.data.DownloadRepository
 import com.down.app.data.MediaItem
@@ -69,6 +71,9 @@ class BrowserViewModel(app: Application) : AndroidViewModel(app) {
 
         @Volatile
         var url: String = ""
+
+        @Volatile
+        var pendingMainMedia: MediaItem? = null
 
         val media = LinkedHashMap<String, MediaItem>()
         val blocked = AtomicInteger(0)
@@ -241,6 +246,9 @@ class BrowserViewModel(app: Application) : AndroidViewModel(app) {
             setAcceptCookie(true)
             setAcceptThirdPartyCookies(webView, true)
         }
+        if (WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
+            WebViewCompat.addDocumentStartJavaScript(webView, SNIFF_JS, setOf("*"))
+        }
 
         webView.webViewClient = object : WebViewClient() {
             override fun shouldInterceptRequest(
@@ -249,7 +257,18 @@ class BrowserViewModel(app: Application) : AndroidViewModel(app) {
             ): WebResourceResponse? = intercept(tab, request)
 
             override fun onPageStarted(view: WebView, url: String?, favicon: Bitmap?) {
-                if (url != null) tab.url = url
+                if (url != null) {
+                    if (url != tab.url) {
+                        synchronized(tab.media) { tab.media.clear() }
+                    }
+                    tab.pendingMainMedia?.let { item ->
+                        if (item.url == url) {
+                            synchronized(tab.media) { tab.media[item.url] = item }
+                        }
+                    }
+                    tab.pendingMainMedia = null
+                    tab.url = url
+                }
                 val current = _ui.value
                 _ui.value = current.copy(loading = true, progress = 0)
             }
@@ -303,13 +322,28 @@ class BrowserViewModel(app: Application) : AndroidViewModel(app) {
                 )
             }
         }
-        sniff(tab, url, pageUrl)
+        sniff(tab, url, pageUrl, request.isForMainFrame)
         return null
     }
 
-    private fun sniff(tab: Tab, url: String, pageUrl: String) {
+    private fun sniff(tab: Tab, url: String, pageUrl: String, isMainFrame: Boolean = false) {
         if (!url.startsWith("http") || url.length > 2048) return
         val kind = kindFor(url) ?: return
+        if (isMainFrame) {
+            val item = MediaItem(
+                url = url,
+                pageUrl = pageUrl,
+                kind = kind,
+                title = fileNameFromUrl(url),
+            )
+            if (tab.url == url) {
+                synchronized(tab.media) { tab.media[url] = item }
+                publishThrottled()
+            } else {
+                tab.pendingMainMedia = item
+            }
+            return
+        }
         synchronized(tab.media) {
             if (tab.media.size >= 150 || tab.media.containsKey(url)) return
             tab.media[url] = MediaItem(
@@ -324,6 +358,7 @@ class BrowserViewModel(app: Application) : AndroidViewModel(app) {
 
     private fun kindFor(url: String): MediaKind? {
         val path = url.substringBefore('?').substringBefore('#').lowercase()
+        val full = url.lowercase()
         return when {
             path.endsWith(".m3u8") || path.endsWith(".mpd") -> MediaKind.STREAM
             path.endsWith(".mp4") || path.endsWith(".webm") || path.endsWith(".mkv") ||
@@ -332,6 +367,8 @@ class BrowserViewModel(app: Application) : AndroidViewModel(app) {
                 path.endsWith(".ogg") -> MediaKind.AUDIO
             path.endsWith(".jpg") || path.endsWith(".jpeg") || path.endsWith(".png") ||
                 path.endsWith(".gif") || path.endsWith(".webp") -> MediaKind.IMAGE
+            full.contains("videoplayback") || full.contains("mime=video") -> MediaKind.VIDEO
+            full.contains("mime=audio") -> MediaKind.AUDIO
             else -> null
         }
     }
@@ -358,9 +395,8 @@ class BrowserViewModel(app: Application) : AndroidViewModel(app) {
             ""
         }
         if (css.isNotEmpty()) {
-            val escaped = css.replace("\\", "\\\\").replace("'", "\\'")
             view.evaluateJavascript(
-                "(function(){var s=document.createElement('style');s.textContent='$escaped';" +
+                "(function(){var s=document.createElement('style');s.textContent='${jsEscape(css)}';" +
                     "document.documentElement.appendChild(s);})()",
                 null,
             )
@@ -426,6 +462,34 @@ class BrowserViewModel(app: Application) : AndroidViewModel(app) {
     fun onBlobEnded(url: String) {
         blobs[url]?.done = true
         publishMediaThrottled(blobs[url]?.tabId ?: activeId)
+    }
+
+    fun onPageElements(tabId: Long, classes: String, ids: String) {
+        val tab = tabs[tabId] ?: return
+        val url = tab.url
+        if (!url.startsWith("http")) return
+        val css = try {
+            RustCore.nativeCosmeticGeneric(url, classes, ids)
+        } catch (_: Throwable) {
+            ""
+        }
+        if (css.isEmpty()) return
+        main.post {
+            tab.webView?.evaluateJavascript(
+                "(function(){var s=document.createElement('style');s.textContent='${jsEscape(css)}';" +
+                    "document.documentElement.appendChild(s);})()",
+                null,
+            )
+        }
+    }
+
+    /** Sumber yang bisa diputar di preview: file hasil tangkapan blob kalau ada, selain itu URL asli. */
+    fun previewSource(item: MediaItem): String {
+        if (item.isBlob) {
+            val file = blobs[item.url]?.file
+            if (file != null && file.exists() && file.length() > 0) return "file://${file.absolutePath}"
+        }
+        return item.url
     }
 
     private fun addBlobMedia(tabId: Long, url: String, size: Long) {
@@ -518,8 +582,11 @@ class BrowserViewModel(app: Application) : AndroidViewModel(app) {
             text.startsWith("file:") || text.startsWith("about:")
         ) return text
         return if (text.contains('.') && !text.contains(' ')) "https://$text"
-        else "https://www.google.com/search?q=${Uri.encode(text)}"
+        else "${store.searchUrlTemplate()}${Uri.encode(text)}"
     }
+
+    private fun jsEscape(value: String): String =
+        value.replace("\\", "\\\\").replace("'", "\\'").replace("\n", "\\n")
 
     private fun fileNameFromUrl(url: String): String {
         val seg = Uri.parse(url).lastPathSegment ?: return url.take(40)
@@ -590,6 +657,18 @@ class BrowserViewModel(app: Application) : AndroidViewModel(app) {
   setInterval(scan, 2000); scan();
   var origPlay = HTMLMediaElement.prototype.play;
   HTMLMediaElement.prototype.play = function() { scan(); return origPlay.apply(this, arguments); };
+  function collect() {
+    try {
+      var cls = {}, ids = {};
+      document.querySelectorAll('[class]').forEach(function(el){ el.classList.forEach(function(c){ cls[c] = 1; }); });
+      document.querySelectorAll('[id]').forEach(function(el){ ids[el.id] = 1; });
+      DownBridge.pageElements(
+        Object.keys(cls).slice(0, 400).join('\n'),
+        Object.keys(ids).slice(0, 400).join('\n')
+      );
+    } catch(e) {}
+  }
+  setTimeout(collect, 1500); setTimeout(collect, 5000);
 })();
 """
     }
@@ -616,5 +695,10 @@ class MediaBridge(private val viewModel: BrowserViewModel, private val tabId: Lo
     @JavascriptInterface
     fun blobEnded(url: String) {
         viewModel.onBlobEnded(url)
+    }
+
+    @JavascriptInterface
+    fun pageElements(classes: String, ids: String) {
+        viewModel.onPageElements(tabId, classes, ids)
     }
 }

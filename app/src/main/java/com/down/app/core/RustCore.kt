@@ -25,6 +25,9 @@ object RustCore {
     external fun nativeCosmeticScript(url: String): String
 
     @JvmStatic
+    external fun nativeCosmeticGeneric(url: String, classes: String, ids: String): String
+
+    @JvmStatic
     external fun nativeLastError(): String
 
     @JvmStatic

@@ -1,6 +1,8 @@
 mod adblock;
 mod download;
 mod hls;
+#[cfg(test)]
+mod test_util;
 
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::{Mutex, OnceLock};
@@ -134,6 +136,37 @@ pub extern "system" fn Java_com_down_app_core_RustCore_nativeCosmeticScript(
         let url = get_string(&mut env, &url);
         let js = adblock::cosmetic_script(&url);
         to_jstring(&mut env, &js)
+    })
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_down_app_core_RustCore_nativeCosmeticGeneric(
+    mut env: JNIEnv,
+    _class: JClass,
+    url: JString,
+    classes: JString,
+    ids: JString,
+) -> jstring {
+    guarded(std::ptr::null_mut(), || {
+        let url = get_string(&mut env, &url);
+        let classes_raw = get_string(&mut env, &classes);
+        let ids_raw = get_string(&mut env, &ids);
+        let classes: Vec<String> = classes_raw
+            .split('\n')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .take(500)
+            .map(str::to_string)
+            .collect();
+        let ids: Vec<String> = ids_raw
+            .split('\n')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .take(500)
+            .map(str::to_string)
+            .collect();
+        let css = adblock::cosmetic_generic(&url, &classes, &ids);
+        to_jstring(&mut env, &css)
     })
 }
 

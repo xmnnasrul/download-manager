@@ -37,6 +37,12 @@ class SettingsStore private constructor(context: Context) {
     private val _bookmarks = MutableStateFlow(readBookmarks())
     val bookmarks: StateFlow<List<Bookmark>> = _bookmarks.asStateFlow()
 
+    private val _searchEngine = MutableStateFlow(prefs.getString(KEY_SEARCH_ENGINE, "google") ?: "google")
+    val searchEngine: StateFlow<String> = _searchEngine.asStateFlow()
+
+    private val _wifiOnly = MutableStateFlow(prefs.getBoolean(KEY_WIFI_ONLY, false))
+    val wifiOnly: StateFlow<Boolean> = _wifiOnly.asStateFlow()
+
     var userAgent: String
         get() = prefs.getString(KEY_USER_AGENT, "") ?: ""
         set(value) {
@@ -128,6 +134,57 @@ class SettingsStore private constructor(context: Context) {
 
     fun isBookmarked(url: String): Boolean = _bookmarks.value.any { it.url == url }
 
+    fun setSearchEngine(id: String) {
+        prefs.edit().putString(KEY_SEARCH_ENGINE, id).apply()
+        _searchEngine.value = id
+    }
+
+    fun searchUrlTemplate(): String = when (_searchEngine.value) {
+        "duckduckgo" -> "https://duckduckgo.com/?q="
+        "bing" -> "https://www.bing.com/search?q="
+        else -> "https://www.google.com/search?q="
+    }
+
+    fun setWifiOnly(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_WIFI_ONLY, enabled).apply()
+        _wifiOnly.value = enabled
+    }
+
+    fun exportBookmarks(): String {
+        val arr = JSONArray()
+        _bookmarks.value.forEach { b -> arr.put(JSONObject().put("url", b.url).put("title", b.title)) }
+        return arr.toString(2)
+    }
+
+    /** Gabungkan bookmark dari JSON. Return jumlah yang kebaca dari file. */
+    fun importBookmarks(json: String): Int {
+        val parsed = runCatching {
+            val arr = JSONArray(json)
+            (0 until arr.length()).mapNotNull { i ->
+                val o = arr.optJSONObject(i) ?: return@mapNotNull null
+                val url = o.optString("url").ifBlank { return@mapNotNull null }
+                Bookmark(url, o.optString("title", url))
+            }
+        }.getOrDefault(emptyList())
+        if (parsed.isEmpty()) return 0
+        val merged = (_bookmarks.value + parsed).distinctBy { it.url }
+        _bookmarks.value = merged
+        persistBookmarks(merged)
+        return parsed.size
+    }
+
+    fun exportFilterUrls(): String = _filterUrls.value.joinToString("\n")
+
+    fun importFilterUrls(text: String) {
+        val extra = text.split('\n')
+            .map { it.trim() }
+            .filter { it.startsWith("http") }
+        if (extra.isEmpty()) return
+        val next = (_filterUrls.value + extra).distinct()
+        prefs.edit().putString(KEY_FILTER_URLS, next.joinToString("\n")).apply()
+        _filterUrls.value = next
+    }
+
     private fun readList(key: String): List<String> =
         prefs.getString(key, null)?.split('\n')?.filter { it.isNotBlank() } ?: emptyList()
 
@@ -183,6 +240,8 @@ class SettingsStore private constructor(context: Context) {
         private const val KEY_HISTORY = "history"
         private const val KEY_BOOKMARKS = "bookmarks"
         private const val KEY_USER_AGENT = "user_agent"
+        private const val KEY_SEARCH_ENGINE = "search_engine"
+        private const val KEY_WIFI_ONLY = "wifi_only"
 
         @Volatile
         private var instance: SettingsStore? = null

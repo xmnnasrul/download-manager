@@ -99,3 +99,22 @@ pub fn cosmetic_script(url: &str) -> String {
         None => String::new(),
     })
 }
+
+/// Selector CSS generik berdasarkan class/id yang ada di halaman.
+pub fn cosmetic_generic(url: &str, classes: &[String], ids: &[String]) -> String {
+    with_engine(|engine| {
+        let Some(engine) = engine else {
+            return String::new();
+        };
+        let resources = engine.url_cosmetic_resources(url);
+        let selectors = engine.hidden_class_id_selectors(
+            classes.iter().map(|c| c.as_str()),
+            ids.iter().map(|i| i.as_str()),
+            &resources.exceptions,
+        );
+        if selectors.is_empty() {
+            return String::new();
+        }
+        format!("{} {{ display: none !important; }}", selectors.join(", "))
+    })
+}

@@ -7,6 +7,10 @@ import android.media.MediaCodec
 import android.media.MediaExtractor
 import android.media.MediaFormat
 import android.media.MediaMuxer
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
+import android.net.NetworkRequest
 import android.net.Uri
 import android.os.Build
 import android.os.Environment
@@ -18,6 +22,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -43,6 +48,30 @@ class DownloadRepository private constructor(private val context: Context) {
     private val jobs = ConcurrentHashMap<Long, kotlinx.coroutines.Job>()
     private val nextId = AtomicLong(System.currentTimeMillis())
     private val semaphore = Semaphore(2)
+    private val connectivity = context.getSystemService(ConnectivityManager::class.java)
+
+    init {
+        runCatching {
+            val request = NetworkRequest.Builder()
+                .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                .build()
+            connectivity?.registerNetworkCallback(
+                request,
+                object : ConnectivityManager.NetworkCallback() {
+                    override fun onAvailable(network: Network) = resumeWaiting()
+
+                    override fun onCapabilitiesChanged(
+                        network: Network,
+                        caps: NetworkCapabilities,
+                    ) {
+                        if (caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED)) {
+                            resumeWaiting()
+                        }
+                    }
+                },
+            )
+        }
+    }
 
     private fun tempDir(): File =
         File(context.getExternalFilesDir(null) ?: context.filesDir, "downloads").apply { mkdirs() }
@@ -103,6 +132,10 @@ class DownloadRepository private constructor(private val context: Context) {
         semaphore.withPermit {
             val item = find(id) ?: return
             if (item.status == DownloadStatus.DONE) return
+            if (!canDownloadNow()) {
+                update(id) { it.copy(status = DownloadStatus.QUEUED) }
+                return
+            }
             update(id) { it.copy(status = DownloadStatus.RUNNING, error = null, speed = 0) }
             try {
                 if (item.isHls) downloadHls(id) else downloadDirect(id)
@@ -219,6 +252,8 @@ class DownloadRepository private constructor(private val context: Context) {
             fail(id, "Gagal nyimpen ke folder Download")
             return
         }
+        File("${temp.path}.progress").delete()
+        File("${temp.path}.parts").delete()
         update(id) {
             it.copy(
                 status = DownloadStatus.DONE,
@@ -339,9 +374,39 @@ class DownloadRepository private constructor(private val context: Context) {
     }
 
     fun remove(id: Long) {
-        jobs.remove(id)?.cancel()
+        val job = jobs.remove(id)
         _items.update { list -> list.filterNot { it.id == id } }
-        tempFile(id).delete()
+        scope.launch {
+            job?.cancelAndJoin()
+            val temp = tempFile(id)
+            temp.delete()
+            File("${temp.path}.progress").delete()
+            File("${temp.path}.parts").delete()
+        }
+    }
+
+    private fun canDownloadNow(): Boolean {
+        if (!SettingsStore.get(context).wifiOnly.value) return true
+        val manager = connectivity ?: return true
+        val caps = manager.getNetworkCapabilities(manager.activeNetwork) ?: return false
+        return caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
+            caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED)
+    }
+
+    private fun resumeWaiting() {
+        if (!canDownloadNow()) return
+        _items.value.filter { it.status == DownloadStatus.QUEUED }.forEach { item ->
+            if (jobs[item.id]?.isActive != true) {
+                update(item.id) { it.copy(error = null) }
+                jobs[item.id] = scope.launch { process(item.id) }
+            }
+        }
+        if (_items.value.any {
+                it.status == DownloadStatus.QUEUED || it.status == DownloadStatus.RUNNING
+            }
+        ) {
+            ensureService()
+        }
     }
 
     fun clearFinished() {

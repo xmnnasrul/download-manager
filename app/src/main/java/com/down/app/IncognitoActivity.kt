@@ -9,6 +9,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.Scaffold
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
@@ -53,6 +54,9 @@ class IncognitoActivity : ComponentActivity() {
             DownTheme(themeMode = mode) {
                 val vm: BrowserViewModel = viewModel()
                 browserViewModel = vm
+                LaunchedEffect(vm) {
+                    vm.finishEvents.collect { finish() }
+                }
                 Scaffold { padding ->
                     Box(Modifier.fillMaxSize().padding(padding)) {
                         BrowserScreen(vm)

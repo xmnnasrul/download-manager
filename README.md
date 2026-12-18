@@ -98,3 +98,20 @@ Release ditandatangani otomatis kalau `keystore.properties` ada di root project
 (contoh isinya: `storeFile`, `storePassword`, `keyAlias`, `keyPassword`).
 Kalau tidak ada, build release jatuh ke debug key. File keystore dan properties-nya
 sudah masuk `.gitignore` - simpan baik-baik, tanpa itu update APK tidak bisa ditimpa.
+
+## Kalau Play Protect ngeblok
+
+APK sideload dari developer yang belum dikenal Google memang bisa diblok. Tidak ada
+perubahan kode yang menjamin lolos tanpa verifikasi developer ke Google. Untuk instal
+di HP sendiri:
+
+1. Aktifkan Developer options dan USB debugging, lalu sambungkan HP.
+2. Instal lewat adb, yang biasanya nggak kena blokir instal:
+   `adb install -r dist/down-0.1.0-release.apk`
+3. Kalau dari file manager masih diblok: buka Play Store > foto profil > Play Protect >
+   matikan "Scan apps with Play Protect" sementara, instal, lalu nyalakan lagi.
+4. Di Android versi baru yang punya verifikasi developer, izinkan instal dari sumber
+   tidak dikenal di Developer options dan ikuti opsi lanjutan yang muncul.
+
+Pakai release key yang konsisten tiap update, karena ganti key bikin APK lama nggak
+bisa ditimpa dan reputasinya mulai dari nol lagi.

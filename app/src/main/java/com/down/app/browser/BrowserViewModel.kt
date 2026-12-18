@@ -37,8 +37,11 @@ import com.down.app.data.SettingsStore
 import com.down.app.data.YoutubeExtractor
 import com.down.app.data.parseDashManifest
 import com.down.app.service.DownloadService
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import java.io.ByteArrayInputStream
 import java.io.File
@@ -147,6 +150,10 @@ class BrowserViewModel(app: Application) : AndroidViewModel(app) {
     private val _ui = MutableStateFlow(BrowserUi())
     val ui: StateFlow<BrowserUi> = _ui.asStateFlow()
 
+    /** Dipancarkan saat activity incognito harus ditutup (misal tab terakhir ditutup). */
+    private val _finish = MutableSharedFlow<Unit>(extraBufferCapacity = 1)
+    val finishEvents: SharedFlow<Unit> = _finish.asSharedFlow()
+
     private var lastPublish = 0L
 
     init {
@@ -183,6 +190,7 @@ class BrowserViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun closeTab(id: Long) {
+        val closedIndex = tabs.keys.toList().indexOf(id)
         val tab = tabs.remove(id) ?: return
         tab.webView?.apply {
             stopLoading()
@@ -194,15 +202,47 @@ class BrowserViewModel(app: Application) : AndroidViewModel(app) {
         clearBlobsForTab(id)
         youtubeExtracted.remove(id)
         if (tabs.isEmpty()) {
+            if (isolatedIncognito) {
+                // Tab terakhir di sesi incognito ditutup: akhiri activity-nya,
+                // bukan buka tab incognito baru.
+                _finish.tryEmit(Unit)
+                return
+            }
             newTab()
             return
         }
-        if (activeId == id) activeId = tabs.keys.last()
+        if (activeId == id) {
+            // Pilih tab tetangga (kanan dulu, kalau nggak ada baru kiri).
+            val remaining = tabs.keys.toList()
+            activeId = remaining.getOrNull(closedIndex) ?: remaining.last()
+        }
         if (tab.incognito && tabs.values.none { it.incognito }) {
             wipeIncognitoData()
         }
         persistTabs()
         publish()
+    }
+
+    /** Tutup semua tab. Di sesi incognito activity berakhir, di sesi normal mulai tab baru. */
+    fun closeAllTabs() {
+        tabs.keys.toList().forEach { id ->
+            val tab = tabs.remove(id) ?: return@forEach
+            tab.webView?.apply {
+                stopLoading()
+                loadUrl("about:blank")
+                removeAllViews()
+                destroy()
+            }
+            tab.webView = null
+            clearBlobsForTab(id)
+            youtubeExtracted.remove(id)
+        }
+        activeId = 0
+        if (isolatedIncognito) {
+            _finish.tryEmit(Unit)
+            return
+        }
+        newTab()
     }
 
     fun selectTab(id: Long) {

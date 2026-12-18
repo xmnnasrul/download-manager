@@ -9,6 +9,8 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -24,13 +26,20 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.BrightnessAuto
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.DarkMode
+import androidx.compose.material.icons.rounded.Delete
+import androidx.compose.material.icons.rounded.Download
+import androidx.compose.material.icons.rounded.FileDownload
+import androidx.compose.material.icons.rounded.FileUpload
 import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.Language
 import androidx.compose.material.icons.rounded.LightMode
 import androidx.compose.material.icons.rounded.Palette
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Shield
+import androidx.compose.material.icons.rounded.Speed
+import androidx.compose.material.icons.rounded.Storage
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -61,6 +70,7 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun SettingsScreen() {
     val context = LocalContext.current
@@ -84,7 +94,8 @@ fun SettingsScreen() {
 
     var newFilter by remember { mutableStateOf("") }
     var uaDraft by remember { mutableStateOf(store.userAgent) }
-    var feedback by remember { mutableStateOf<String?>(null) }
+    var uaFeedback by remember { mutableStateOf<String?>(null) }
+    var dataFeedback by remember { mutableStateOf<String?>(null) }
     val dateFormat = remember { SimpleDateFormat("dd MMM yyyy HH:mm", Locale("id", "ID")) }
 
     val importBookmarksLauncher =
@@ -94,7 +105,7 @@ fun SettingsScreen() {
                     context.contentResolver.openInputStream(uri)?.bufferedReader()?.use { it.readText() }
                 }.getOrNull().orEmpty()
                 val count = store.importBookmarks(text)
-                feedback = if (count > 0) "$count bookmark diimpor" else "File bookmark nggak kebaca"
+                dataFeedback = if (count > 0) "$count bookmark diimpor" else "File bookmark nggak kebaca"
             }
         }
     val importFiltersLauncher =
@@ -104,7 +115,7 @@ fun SettingsScreen() {
                     context.contentResolver.openInputStream(uri)?.bufferedReader()?.use { it.readText() }
                 }.getOrNull().orEmpty()
                 store.importFilterUrls(text)
-                feedback = "Filter list diimpor, jangan lupa update"
+                dataFeedback = "Filter list diimpor, jangan lupa update"
             }
         }
 
@@ -112,10 +123,10 @@ fun SettingsScreen() {
         Modifier
             .fillMaxSize()
             .verticalScroll(rememberScrollState())
-            .padding(16.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp),
+            .padding(horizontal = 16.dp, vertical = 16.dp),
+        verticalArrangement = Arrangement.spacedBy(16.dp),
     ) {
-        Column {
+        Column(Modifier.padding(horizontal = 4.dp, vertical = 4.dp)) {
             Text("Setelan", style = MaterialTheme.typography.titleLarge)
             Text(
                 "Atur sesuai seleramu",
@@ -125,8 +136,11 @@ fun SettingsScreen() {
         }
 
         SettingsCard("Tampilan", Icons.Rounded.Palette) {
-            Text("Mode tema", style = MaterialTheme.typography.titleSmall)
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            GroupLabel("Mode tema")
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
                 listOf(
                     "system" to ("Sistem" to Icons.Rounded.BrightnessAuto),
                     "light" to ("Terang" to Icons.Rounded.LightMode),
@@ -143,6 +157,81 @@ fun SettingsScreen() {
             }
         }
 
+        SettingsCard("Browser", Icons.Rounded.Language) {
+            GroupLabel("Mesin pencari")
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                listOf("google" to "Google", "duckduckgo" to "DuckDuckGo", "bing" to "Bing")
+                    .forEach { (id, label) ->
+                        FilterChip(
+                            selected = searchEngine == id,
+                            onClick = { store.setSearchEngine(id) },
+                            label = { Text(label) },
+                        )
+                    }
+            }
+
+            GroupLabel("User agent")
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                OutlinedTextField(
+                    value = uaDraft,
+                    onValueChange = { uaDraft = it },
+                    singleLine = true,
+                    placeholder = { Text("Default") },
+                    modifier = Modifier.weight(1f),
+                )
+                Spacer(Modifier.width(8.dp))
+                Button(
+                    onClick = {
+                        store.userAgent = uaDraft.trim()
+                        uaFeedback = "User agent disimpan"
+                    },
+                    enabled = uaDraft.trim() != store.userAgent,
+                ) {
+                    Text("Simpan")
+                }
+            }
+            SupportingText("Kosongkan buat pakai user agent bawaan sistem.")
+            uaFeedback?.let { FeedbackText(it) }
+        }
+
+        SettingsCard("Unduhan", Icons.Rounded.Speed) {
+            SwitchRow(
+                title = "Unduh cuma via Wi-Fi",
+                subtitle = "Unduhan nunggu sampai koneksi Wi-Fi",
+                checked = wifiOnly,
+                onChange = {
+                    store.setWifiOnly(it)
+                    DownloadRepository.get(context).kick()
+                },
+            )
+
+            GroupLabel("Batas kecepatan unduh")
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                listOf(
+                    0L to "Tanpa batas",
+                    1L to "1 MB/s",
+                    2L to "2 MB/s",
+                    5L to "5 MB/s",
+                ).forEach { (mbps, label) ->
+                    val bytes = mbps * 1024 * 1024
+                    FilterChip(
+                        selected = speedLimit == bytes,
+                        onClick = {
+                            store.setSpeedLimit(bytes)
+                            RustCore.nativeSetSpeedLimit(bytes)
+                        },
+                        label = { Text(label) },
+                    )
+                }
+            }
+        }
+
         SettingsCard("Adblock", Icons.Rounded.Shield) {
             SwitchRow(
                 title = "Adblock aktif",
@@ -150,38 +239,33 @@ fun SettingsScreen() {
                 checked = adblock,
                 onChange = { store.setAdblockEnabled(it) },
             )
-            Text(
-                "$ruleCount rule aktif • $totalBlocked iklan diblok total",
-                style = MaterialTheme.typography.bodySmall,
-            )
-            Text(
+            SupportingText("$ruleCount rule aktif · $totalBlocked iklan diblok total")
+            SupportingText(
                 "Terakhir update: ${if (lastUpdate == 0L) "belum pernah" else dateFormat.format(Date(lastUpdate))}",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
             OutlinedButton(onClick = { filters.updateNow() }, enabled = !updating) {
                 Icon(Icons.Rounded.Refresh, contentDescription = null, Modifier.size(16.dp))
                 Spacer(Modifier.width(6.dp))
                 Text(if (updating) "Lagi update..." else "Update filter sekarang")
             }
-            status?.let {
-                Text(
-                    it,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-            }
+            status?.let { SupportingText(it) }
 
-            if (whitelist.isNotEmpty()) {
-                Text("Situs yang dikecualikan", style = MaterialTheme.typography.titleSmall)
+            GroupLabel("Situs yang dikecualikan")
+            if (whitelist.isEmpty()) {
+                SupportingText("Belum ada situs yang dikecualikan.")
+            } else {
                 whitelist.forEach { host ->
                     CompactRow(host) { store.setWhitelisted(host, false) }
                 }
             }
 
-            Text("Sumber filter", style = MaterialTheme.typography.titleSmall)
-            filterUrls.forEach { url ->
-                CompactRow(url, small = true) { store.removeFilterUrl(url) }
+            GroupLabel("Sumber filter")
+            if (filterUrls.isEmpty()) {
+                SupportingText("Belum ada sumber filter.")
+            } else {
+                filterUrls.forEach { url ->
+                    CompactRow(url, small = true) { store.removeFilterUrl(url) }
+                }
             }
             Row(verticalAlignment = Alignment.CenterVertically) {
                 OutlinedTextField(
@@ -204,123 +288,87 @@ fun SettingsScreen() {
             }
         }
 
-        SettingsCard("Browser", Icons.Rounded.Language) {
-            Text("Mesin pencari", style = MaterialTheme.typography.titleSmall)
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                listOf("google" to "Google", "duckduckgo" to "DuckDuckGo", "bing" to "Bing")
-                    .forEach { (id, label) ->
-                        FilterChip(
-                            selected = searchEngine == id,
-                            onClick = { store.setSearchEngine(id) },
-                            label = { Text(label) },
-                        )
-                    }
-            }
-
-            SwitchRow(
-                title = "Unduh cuma via Wi-Fi",
-                subtitle = "Unduhan nunggu sampai koneksi Wi-Fi",
-                checked = wifiOnly,
-                onChange = {
-                    store.setWifiOnly(it)
-                    DownloadRepository.get(context).kick()
-                },
-            )
-
-            Text("Batas kecepatan unduh", style = MaterialTheme.typography.titleSmall)
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                listOf(
-                    0L to "Tanpa batas",
-                    1L to "1 MB/s",
-                    2L to "2 MB/s",
-                    5L to "5 MB/s",
-                ).forEach { (mbps, label) ->
-                    val bytes = mbps * 1024 * 1024
-                    FilterChip(
-                        selected = speedLimit == bytes,
-                        onClick = {
-                            store.setSpeedLimit(bytes)
-                            RustCore.nativeSetSpeedLimit(bytes)
-                        },
-                        label = { Text(label) },
-                    )
+        SettingsCard("Data", Icons.Rounded.Storage) {
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                OutlinedButton(
+                    onClick = { store.clearHistory() },
+                    enabled = history.isNotEmpty(),
+                    colors = ButtonDefaults.outlinedButtonColors(
+                        contentColor = MaterialTheme.colorScheme.error,
+                    ),
+                ) {
+                    Icon(Icons.Rounded.Delete, contentDescription = null, Modifier.size(16.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text("Riwayat (${history.size})")
+                }
+                OutlinedButton(
+                    onClick = { store.clearBookmarks() },
+                    enabled = bookmarks.isNotEmpty(),
+                    colors = ButtonDefaults.outlinedButtonColors(
+                        contentColor = MaterialTheme.colorScheme.error,
+                    ),
+                ) {
+                    Icon(Icons.Rounded.Delete, contentDescription = null, Modifier.size(16.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text("Bookmark (${bookmarks.size})")
                 }
             }
 
-            Text("User agent", style = MaterialTheme.typography.titleSmall)
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                OutlinedTextField(
-                    value = uaDraft,
-                    onValueChange = { uaDraft = it },
-                    singleLine = true,
-                    placeholder = { Text("Kosongkan buat default") },
-                    modifier = Modifier.weight(1f),
-                )
-                Spacer(Modifier.width(8.dp))
-                Button(onClick = {
-                    store.userAgent = uaDraft.trim()
-                    feedback = "User agent disimpan"
-                }) {
-                    Text("Simpan")
-                }
-            }
-
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                OutlinedButton(onClick = { store.clearHistory() }) {
-                    Text("Hapus riwayat (${history.size})")
-                }
-                OutlinedButton(onClick = { store.clearBookmarks() }) {
-                    Text("Hapus bookmark (${bookmarks.size})")
-                }
-            }
-
-            Text("Impor / ekspor", style = MaterialTheme.typography.titleSmall)
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            GroupLabel("Impor / ekspor")
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
                 OutlinedButton(
                     onClick = {
                         shareText(context, store.exportBookmarks(), "Ekspor bookmark")
                     },
-                ) { Text("Ekspor bookmark") }
+                ) {
+                    Icon(Icons.Rounded.FileUpload, contentDescription = null, Modifier.size(16.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text("Ekspor bookmark")
+                }
                 OutlinedButton(onClick = { importBookmarksLauncher.launch(arrayOf("*/*")) }) {
+                    Icon(Icons.Rounded.FileDownload, contentDescription = null, Modifier.size(16.dp))
+                    Spacer(Modifier.width(6.dp))
                     Text("Impor bookmark")
                 }
-            }
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 OutlinedButton(
                     onClick = {
                         shareText(context, store.exportFilterUrls(), "Ekspor filter list")
                     },
-                ) { Text("Ekspor filter") }
+                ) {
+                    Icon(Icons.Rounded.FileUpload, contentDescription = null, Modifier.size(16.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text("Ekspor filter")
+                }
                 OutlinedButton(onClick = { importFiltersLauncher.launch(arrayOf("*/*")) }) {
+                    Icon(Icons.Rounded.FileDownload, contentDescription = null, Modifier.size(16.dp))
+                    Spacer(Modifier.width(6.dp))
                     Text("Impor filter")
                 }
             }
-            feedback?.let {
-                Text(
-                    it,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.primary,
-                )
-            }
+            SupportingText("Ekspor mengirim file teks lewat menu bagikan.")
+            dataFeedback?.let { FeedbackText(it) }
         }
 
         SettingsCard("Tentang", Icons.Rounded.Info) {
             Text("Down 0.1.0", style = MaterialTheme.typography.titleSmall)
-            Text(
+            SupportingText(
                 "Browser + download manager buat Android. Mesin unduhan, adblock, dan HLS ditulis di Rust; tampilannya Kotlin + Jetpack Compose.",
-                style = MaterialTheme.typography.bodySmall,
             )
-            Text(
+            SupportingText(
                 "Adblock pakai adblock-rust (Brave) dengan filter EasyList, EasyPrivacy, dan ABPindo.",
-                style = MaterialTheme.typography.bodySmall,
             )
-            Text(
+            SupportingText(
                 "Download cuma buat konten yang memang boleh kamu akses dan simpan. Nggak ada bypass DRM di app ini.",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
         }
-        Spacer(Modifier.height(12.dp))
+
+        Spacer(Modifier.height(4.dp))
     }
 }
 
@@ -337,9 +385,12 @@ private fun SettingsCard(
     ) {
         Column(
             Modifier.padding(16.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier.padding(bottom = 4.dp),
+            ) {
                 Box(
                     Modifier
                         .size(28.dp)
@@ -362,6 +413,35 @@ private fun SettingsCard(
     }
 }
 
+/** Label grup di dalam kartu - lebih kecil dari judul kartu, lebih tegas dari isi. */
+@Composable
+private fun GroupLabel(text: String) {
+    Text(
+        text,
+        style = MaterialTheme.typography.labelLarge,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+        modifier = Modifier.padding(top = 8.dp),
+    )
+}
+
+@Composable
+private fun SupportingText(text: String) {
+    Text(
+        text,
+        style = MaterialTheme.typography.bodySmall,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+    )
+}
+
+@Composable
+private fun FeedbackText(text: String) {
+    Text(
+        text,
+        style = MaterialTheme.typography.bodySmall,
+        color = MaterialTheme.colorScheme.primary,
+    )
+}
+
 @Composable
 private fun SwitchRow(
     title: String,
@@ -371,12 +451,8 @@ private fun SwitchRow(
 ) {
     Row(verticalAlignment = Alignment.CenterVertically) {
         Column(Modifier.weight(1f)) {
-            Text(title)
-            Text(
-                subtitle,
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
+            Text(title, style = MaterialTheme.typography.bodyLarge)
+            SupportingText(subtitle)
         }
         Switch(checked = checked, onCheckedChange = onChange)
     }
@@ -389,7 +465,7 @@ private fun CompactRow(text: String, small: Boolean = false, onRemove: () -> Uni
             text,
             Modifier.weight(1f),
             style = if (small) MaterialTheme.typography.bodySmall else MaterialTheme.typography.bodyMedium,
-            maxLines = 1,
+            maxLines = if (small) 2 else 1,
             overflow = TextOverflow.Ellipsis,
         )
         IconButton(onClick = onRemove) {

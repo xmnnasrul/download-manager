@@ -115,11 +115,13 @@ import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.DefaultHttpDataSource
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.hls.HlsMediaSource
+import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.ui.PlayerView
 import coil.compose.AsyncImage
 import com.down.app.IncognitoActivity
 import com.down.app.browser.BrowserViewModel
 import com.down.app.data.Bookmark
+import com.down.app.data.DownloadRepository
 import com.down.app.data.HistoryEntry
 import com.down.app.data.MediaItem
 import com.down.app.data.MediaKind
@@ -413,12 +415,23 @@ fun BrowserScreen(viewModel: BrowserViewModel) {
                         "Tab terbuka",
                         style = MaterialTheme.typography.titleMedium,
                         modifier = Modifier.weight(1f),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
                     )
                     Text(
                         "${ui.tabs.size} tab",
                         style = MaterialTheme.typography.labelMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
+                    if (ui.tabs.isNotEmpty()) {
+                        Spacer(Modifier.width(4.dp))
+                        TextButton(onClick = {
+                            showTabs = false
+                            viewModel.closeAllTabs()
+                        }) {
+                            Text("Tutup semua")
+                        }
+                    }
                 }
                 Spacer(Modifier.height(12.dp))
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -1001,7 +1014,7 @@ private fun MediaPreviewDialog(
                             contentScale = ContentScale.Fit,
                             modifier = Modifier.fillMaxSize(),
                         )
-                        playable -> VideoPreview(previewUrl)
+                        playable -> VideoPreview(previewUrl, item.pageUrl)
                         else -> Text(
                             "Preview cuma buat video dan gambar. Stream blob bisa langsung diunduh.",
                             color = Color.White,
@@ -1040,21 +1053,31 @@ private fun openIncognito(context: Context, viewModel: BrowserViewModel) {
 
 @androidx.annotation.OptIn(UnstableApi::class)
 @Composable
-private fun VideoPreview(url: String) {
+private fun VideoPreview(url: String, referer: String) {
     val context = LocalContext.current
-    val exoPlayer = remember(url) {
-        ExoPlayer.Builder(context).build().apply {
-            if (url.contains(".m3u8", ignoreCase = true)) {
-                setMediaSource(
-                    HlsMediaSource.Factory(DefaultHttpDataSource.Factory())
-                        .createMediaSource(Media3Item.fromUri(url)),
-                )
-            } else {
-                setMediaItem(Media3Item.fromUri(url))
+    val exoPlayer = remember(url, referer) {
+        // Samain header dengan jalur download: banyak host nolak tanpa Referer/UA.
+        val httpFactory = DefaultHttpDataSource.Factory()
+            .setUserAgent(DownloadRepository.USER_AGENT)
+            .setDefaultRequestProperties(
+                buildMap {
+                    if (referer.startsWith("http")) put("Referer", referer)
+                },
+            )
+        ExoPlayer.Builder(context)
+            .setMediaSourceFactory(DefaultMediaSourceFactory(httpFactory))
+            .build().apply {
+                if (url.contains(".m3u8", ignoreCase = true)) {
+                    setMediaSource(
+                        HlsMediaSource.Factory(httpFactory)
+                            .createMediaSource(Media3Item.fromUri(url)),
+                    )
+                } else {
+                    setMediaItem(Media3Item.fromUri(url))
+                }
+                prepare()
+                playWhenReady = true
             }
-            prepare()
-            playWhenReady = true
-        }
     }
     DisposableEffect(exoPlayer) {
         onDispose { exoPlayer.release() }

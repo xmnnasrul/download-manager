@@ -19,6 +19,7 @@ import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
 import android.webkit.WebStorage
 import android.webkit.WebView
+import android.webkit.WebView.HitTestResult
 import android.webkit.WebViewClient
 import android.webkit.WebViewDatabase
 import android.widget.Toast
@@ -28,11 +29,13 @@ import androidx.webkit.WebViewFeature
 import com.down.app.core.RustCore
 import com.down.app.core.isIncognitoProcess
 import com.down.app.data.DownloadRepository
+import com.down.app.data.HlsVariants
 import com.down.app.data.MediaItem
 import com.down.app.data.MediaKind
 import com.down.app.data.Mp4Muxer
 import com.down.app.data.SettingsStore
 import com.down.app.data.YoutubeExtractor
+import com.down.app.data.parseDashManifest
 import com.down.app.service.DownloadService
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -40,6 +43,8 @@ import kotlinx.coroutines.flow.asStateFlow
 import java.io.ByteArrayInputStream
 import java.io.File
 import java.io.RandomAccessFile
+import java.net.HttpURLConnection
+import java.net.URL
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicInteger
@@ -67,6 +72,26 @@ data class BrowserUi(
     val blocked: Int = 0,
     val bookmarked: Boolean = false,
     val whitelisted: Boolean = false,
+    val desktopMode: Boolean = false,
+    val findVisible: Boolean = false,
+    val findResult: String = "",
+    val qualityPrompt: QualityPrompt? = null,
+    val longPress: LongPressInfo? = null,
+)
+
+/** Satu pilihan kualitas. `dashVideoIndex` null berarti varian HLS (URL beda). */
+data class QualityOption(
+    val label: String,
+    val url: String,
+    val dashVideoIndex: Int? = null,
+)
+
+data class QualityPrompt(val item: MediaItem, val options: List<QualityOption>)
+
+data class LongPressInfo(
+    val url: String,
+    val isImage: Boolean,
+    val downloadable: Boolean,
 )
 
 class BrowserViewModel(app: Application) : AndroidViewModel(app) {
@@ -85,6 +110,9 @@ class BrowserViewModel(app: Application) : AndroidViewModel(app) {
 
         val media = LinkedHashMap<String, MediaItem>()
         val blocked = AtomicInteger(0)
+
+        /** Host yang user-agent-nya sudah diterapkan di WebView tab ini. */
+        var desktopAppliedHost: String? = null
     }
 
     private data class BlobCapture(
@@ -106,6 +134,7 @@ class BrowserViewModel(app: Application) : AndroidViewModel(app) {
     private val tabs = LinkedHashMap<Long, Tab>()
     private var nextTabId = 1L
     private var activeId = 0L
+    private var restoring = false
 
     private val blobs = ConcurrentHashMap<String, BlobCapture>()
     private val pendingBlobs = ConcurrentHashMap<String, String>()
@@ -120,7 +149,21 @@ class BrowserViewModel(app: Application) : AndroidViewModel(app) {
     private var lastPublish = 0L
 
     init {
-        newTab(incognito = isolatedIncognito, url = HOME_URL)
+        if (isolatedIncognito) {
+            newTab(incognito = true, url = HOME_URL)
+        } else {
+            val (urls, activeIndex) = store.loadTabs()
+            restoring = true
+            if (urls.isEmpty()) {
+                newTab(url = HOME_URL)
+            } else {
+                urls.take(MAX_RESTORED_TABS).forEach { newTab(url = it) }
+            }
+            restoring = false
+            tabs.keys.toList().getOrNull(activeIndex)?.let { activeId = it }
+            persistTabs()
+            publish()
+        }
     }
 
     // ---------- Tab management ----------
@@ -129,9 +172,11 @@ class BrowserViewModel(app: Application) : AndroidViewModel(app) {
         val tab = Tab(nextTabId++, incognito || isolatedIncognito)
         tabs[tab.id] = tab
         activeId = tab.id
+        tab.url = url ?: HOME_URL
         val webView = createWebView(tab)
         tab.webView = webView
-        webView.loadUrl(url ?: HOME_URL)
+        webView.loadUrl(tab.url)
+        persistTabs()
         publish()
         return tab.id
     }
@@ -155,12 +200,14 @@ class BrowserViewModel(app: Application) : AndroidViewModel(app) {
         if (tab.incognito && tabs.values.none { it.incognito }) {
             wipeIncognitoData()
         }
+        persistTabs()
         publish()
     }
 
     fun selectTab(id: Long) {
         if (tabs.containsKey(id)) {
             activeId = id
+            persistTabs()
             publish()
         }
     }
@@ -221,6 +268,121 @@ class BrowserViewModel(app: Application) : AndroidViewModel(app) {
         publish()
     }
 
+    /** Simpan tab non-incognito biar kebuka lagi di sesi berikutnya. */
+    private fun persistTabs() {
+        if (isolatedIncognito || restoring) return
+        val open = tabs.values.filterNot { it.incognito }
+        if (open.isEmpty()) {
+            store.saveTabs(emptyList(), 0)
+            return
+        }
+        val activeIndex = open.indexOfFirst { it.id == activeId }.coerceAtLeast(0)
+        store.saveTabs(open.map { it.url.ifBlank { HOME_URL } }, activeIndex)
+    }
+
+    // ---------- Mode desktop per situs ----------
+
+    fun toggleDesktopForActiveSite() {
+        val tab = tabs[activeId] ?: return
+        val host = runCatching { Uri.parse(tab.url).host }.getOrNull() ?: return
+        store.setDesktop(host, !store.isDesktop(host))
+        tab.desktopAppliedHost = host
+        tab.webView?.settings?.userAgentString =
+            if (store.isDesktop(host)) DESKTOP_UA else mobileUa()
+        tab.webView?.reload()
+        publish()
+    }
+
+    /** Terapkan user agent sesuai host halaman, reload sekali kalau berubah. */
+    private fun syncDesktopMode(tab: Tab, url: String) {
+        val host = runCatching { Uri.parse(url).host }.getOrNull() ?: return
+        if (tab.desktopAppliedHost == host) return
+        val webView = tab.webView ?: return
+        tab.desktopAppliedHost = host
+        val wantDesktop = store.isDesktop(host)
+        val hasDesktopUa = webView.settings.userAgentString == DESKTOP_UA
+        if (wantDesktop != hasDesktopUa) {
+            webView.settings.userAgentString = if (wantDesktop) DESKTOP_UA else mobileUa()
+            webView.reload()
+        }
+    }
+
+    private fun mobileUa(): String =
+        store.userAgent.ifBlank { WebSettings.getDefaultUserAgent(context) }
+
+    // ---------- Cari di halaman ----------
+
+    fun showFind() {
+        _ui.value = _ui.value.copy(findVisible = true)
+    }
+
+    fun hideFind() {
+        tabs[activeId]?.webView?.clearMatches()
+        _ui.value = _ui.value.copy(findVisible = false, findResult = "")
+    }
+
+    fun findInPage(query: String) {
+        val webView = tabs[activeId]?.webView ?: return
+        if (query.isBlank()) {
+            webView.clearMatches()
+            _ui.value = _ui.value.copy(findResult = "")
+            return
+        }
+        webView.findAllAsync(query)
+    }
+
+    fun findNext(forward: Boolean) {
+        tabs[activeId]?.webView?.findNext(forward)
+    }
+
+    // ---------- Aksi kontekstual ----------
+
+    fun dismissLongPress() {
+        _ui.value = _ui.value.copy(longPress = null)
+    }
+
+    fun openLongPressInNewTab() {
+        val info = _ui.value.longPress ?: return
+        dismissLongPress()
+        newTab(url = info.url)
+    }
+
+    fun downloadLongPress() {
+        val info = _ui.value.longPress ?: return
+        dismissLongPress()
+        val kind = if (info.isImage) MediaKind.IMAGE else kindFor(info.url) ?: MediaKind.VIDEO
+        downloadMedia(
+            MediaItem(
+                url = info.url,
+                pageUrl = tabs[activeId]?.url ?: "",
+                kind = kind,
+                title = fileNameFromUrl(info.url),
+                capturedAt = System.currentTimeMillis(),
+            ),
+        )
+    }
+
+    /** Link dari clipboard: media langsung masuk antrean, selain itu dibuka. */
+    fun handleClipboardUrl(text: String) {
+        val value = text.trim()
+        if (value.isEmpty()) return
+        val kind = if (value.startsWith("http")) kindFor(value) else null
+        if (kind != null) {
+            downloadMedia(
+                MediaItem(
+                    url = value,
+                    pageUrl = tabs[activeId]?.url ?: "",
+                    kind = kind,
+                    title = fileNameFromUrl(value),
+                    capturedAt = System.currentTimeMillis(),
+                ),
+            )
+            main.post { Toast.makeText(context, "Link media masuk antrean", Toast.LENGTH_SHORT).show() }
+        } else {
+            loadUrl(value)
+        }
+    }
+
     // ---------- Media ----------
 
     fun downloadMedia(item: MediaItem) {
@@ -239,12 +401,92 @@ class BrowserViewModel(app: Application) : AndroidViewModel(app) {
                     )
                 }
             }
-        } else if (isolatedIncognito) {
-            handOffUrl(item)
+            return
+        }
+        // HLS/DASH: tawarkan kualitas dulu kalau manifestnya punya beberapa varian.
+        if (item.kind == MediaKind.STREAM && !isolatedIncognito &&
+            (item.url.contains(".m3u8", true) || item.url.contains(".mpd", true))
+        ) {
+            netExecutor.execute {
+                val options = runCatching { qualityOptions(item) }.getOrDefault(emptyList())
+                main.post {
+                    if (options.size > 1) {
+                        _ui.value = _ui.value.copy(qualityPrompt = QualityPrompt(item, options))
+                    } else {
+                        enqueue(item)
+                    }
+                }
+            }
+            return
+        }
+        enqueue(item)
+    }
+
+    private fun enqueue(item: MediaItem, dashVideoIndex: Int? = null) {
+        if (isolatedIncognito) handOffUrl(item) else repository.enqueue(item, dashVideoIndex)
+    }
+
+    fun dismissQuality() {
+        _ui.value = _ui.value.copy(qualityPrompt = null)
+    }
+
+    fun chooseQuality(option: QualityOption) {
+        val prompt = _ui.value.qualityPrompt ?: return
+        _ui.value = _ui.value.copy(qualityPrompt = null)
+        val item = prompt.item
+        val titled = item.copy(title = "${item.title} (${option.label})")
+        if (option.dashVideoIndex == null) {
+            // Varian HLS punya URL playlist sendiri.
+            enqueue(titled.copy(url = option.url))
         } else {
-            repository.enqueue(item)
+            enqueue(titled, option.dashVideoIndex)
         }
     }
+
+    /** Daftar varian HLS atau representasi video DASH untuk manifest ini. */
+    private fun qualityOptions(item: MediaItem): List<QualityOption> {
+        val referer = if (item.pageUrl.startsWith("http")) item.pageUrl else ""
+        val text = fetchText(item.url, referer) ?: return emptyList()
+        if (item.url.contains(".mpd", true)) {
+            val manifest = parseDashManifest(text, item.url)
+            return manifest.videoOptions.mapIndexed { index, track ->
+                QualityOption(
+                    label = qualityLabel(track.height, track.bandwidth, track.codecs),
+                    url = item.url,
+                    dashVideoIndex = index,
+                )
+            }
+        }
+        return parseHlsVariants(text, item.url)
+    }
+
+    private fun qualityLabel(height: Int, bandwidth: Long, fallback: String = "video"): String =
+        buildString {
+            if (height > 0) append("${height}p")
+            if (bandwidth > 0) {
+                if (isNotEmpty()) append(" • ")
+                append(formatBitrate(bandwidth))
+            }
+            if (isEmpty()) append(fallback)
+        }
+
+    private fun formatBitrate(bandwidth: Long): String {
+        val mbps = bandwidth / 1_000_000.0
+        return if (mbps >= 1) String.format("%.1f Mbps", mbps)
+        else "${bandwidth / 1000} kbps"
+    }
+
+    private fun parseHlsVariants(text: String, baseUrl: String): List<QualityOption> =
+        HlsVariants.parse(text, baseUrl).map { QualityOption(it.label, it.url) }
+
+    private fun fetchText(url: String, referer: String): String? = runCatching {
+        val conn = URL(url).openConnection() as HttpURLConnection
+        conn.connectTimeout = 10_000
+        conn.readTimeout = 15_000
+        conn.setRequestProperty("User-Agent", mobileUa())
+        if (referer.isNotEmpty()) conn.setRequestProperty("Referer", referer)
+        conn.inputStream.bufferedReader().use { it.readText() }
+    }.getOrNull()
 
     /** Proses incognito nggak punya akses ke antrean proses utama: kirim lewat service. */
     private fun handOffUrl(item: MediaItem) {
@@ -293,6 +535,11 @@ class BrowserViewModel(app: Application) : AndroidViewModel(app) {
             val customUserAgent = store.userAgent
             if (customUserAgent.isNotBlank()) userAgentString = customUserAgent
         }
+        val initialHost = runCatching { Uri.parse(tab.url).host }.getOrNull()
+        tab.desktopAppliedHost = initialHost
+        if (initialHost != null && store.isDesktop(initialHost)) {
+            webView.settings.userAgentString = DESKTOP_UA
+        }
         if (tab.incognito) {
             webView.settings.cacheMode = WebSettings.LOAD_NO_CACHE
             @Suppress("DEPRECATION")
@@ -340,6 +587,8 @@ class BrowserViewModel(app: Application) : AndroidViewModel(app) {
                 if (!tab.incognito && url != null) store.addHistory(url, view.title ?: url)
                 injectAfterLoad(tab, view, url ?: tab.url)
                 maybeExtractYoutube(tab, url ?: tab.url)
+                syncDesktopMode(tab, url ?: tab.url)
+                persistTabs()
                 publish()
             }
         }
@@ -356,6 +605,40 @@ class BrowserViewModel(app: Application) : AndroidViewModel(app) {
                     tab.title = title
                     publishThrottled()
                 }
+            }
+        }
+
+        @Suppress("DEPRECATION")
+        webView.setFindListener { activeMatchOrdinal, numberOfMatches, _ ->
+            if (tab.id == activeId) {
+                _ui.value = _ui.value.copy(
+                    findResult = if (numberOfMatches > 0) {
+                        "${activeMatchOrdinal + 1}/$numberOfMatches"
+                    } else {
+                        "Nggak ketemu"
+                    },
+                )
+            }
+        }
+
+        webView.setOnLongClickListener { v ->
+            val hit = (v as WebView).hitTestResult
+            val extra = hit.extra
+            val linkType = hit.type == HitTestResult.SRC_ANCHOR_TYPE ||
+                hit.type == HitTestResult.SRC_IMAGE_ANCHOR_TYPE ||
+                hit.type == HitTestResult.IMAGE_TYPE
+            if (linkType && !extra.isNullOrBlank()) {
+                val image = hit.type == HitTestResult.IMAGE_TYPE
+                _ui.value = _ui.value.copy(
+                    longPress = LongPressInfo(
+                        url = extra,
+                        isImage = image,
+                        downloadable = image || kindFor(extra) != null,
+                    ),
+                )
+                true
+            } else {
+                false
             }
         }
 
@@ -647,6 +930,12 @@ class BrowserViewModel(app: Application) : AndroidViewModel(app) {
             bookmarked = tab?.url?.let { store.isBookmarked(it) } ?: false,
             whitelisted = runCatching { Uri.parse(tab?.url ?: "").host }.getOrNull()
                 ?.let { store.isWhitelisted(it) } ?: false,
+            desktopMode = runCatching { Uri.parse(tab?.url ?: "").host }.getOrNull()
+                ?.let { store.isDesktop(it) } ?: false,
+            findVisible = current.findVisible,
+            findResult = current.findResult,
+            qualityPrompt = current.qualityPrompt,
+            longPress = current.longPress,
         )
     }
 
@@ -737,6 +1026,9 @@ class BrowserViewModel(app: Application) : AndroidViewModel(app) {
     companion object {
         const val HOME_URL = "https://www.google.com"
         private const val MAX_BLOB = 300L * 1024 * 1024
+        private const val MAX_RESTORED_TABS = 8
+        const val DESKTOP_UA =
+            "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Safari/537.36"
 
         private val SNIFF_JS = """
 (function(){

@@ -1,6 +1,7 @@
 package com.down.app
 
 import android.os.Bundle
+import android.view.WindowManager
 import android.webkit.WebView
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
@@ -32,6 +33,11 @@ class IncognitoActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        // Cegah screenshot dan preview di recent apps buat sesi incognito.
+        window.setFlags(
+            WindowManager.LayoutParams.FLAG_SECURE,
+            WindowManager.LayoutParams.FLAG_SECURE,
+        )
         synchronized(SUFFIX_LOCK) {
             if (!suffixSet) {
                 WebView.setDataDirectorySuffix("incognito")

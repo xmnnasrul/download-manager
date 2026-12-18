@@ -46,6 +46,12 @@ class SettingsStore private constructor(context: Context) {
     private val _themeMode = MutableStateFlow(prefs.getString(KEY_THEME_MODE, "system") ?: "system")
     val themeMode: StateFlow<String> = _themeMode.asStateFlow()
 
+    private val _desktopHosts = MutableStateFlow(prefs.getStringSet(KEY_DESKTOP_HOSTS, emptySet()) ?: emptySet())
+    val desktopHosts: StateFlow<Set<String>> = _desktopHosts.asStateFlow()
+
+    private val _speedLimit = MutableStateFlow(prefs.getLong(KEY_SPEED_LIMIT, 0L))
+    val speedLimit: StateFlow<Long> = _speedLimit.asStateFlow()
+
     var userAgent: String
         get() = prefs.getString(KEY_USER_AGENT, "") ?: ""
         set(value) {
@@ -158,6 +164,37 @@ class SettingsStore private constructor(context: Context) {
         _themeMode.value = mode
     }
 
+    fun setDesktop(host: String, enabled: Boolean) {
+        val next = _desktopHosts.value.toMutableSet().apply {
+            if (enabled) add(host) else remove(host)
+        }
+        prefs.edit().putStringSet(KEY_DESKTOP_HOSTS, next).apply()
+        _desktopHosts.value = next
+    }
+
+    fun isDesktop(host: String): Boolean = _desktopHosts.value.contains(host)
+
+    fun setSpeedLimit(bytesPerSec: Long) {
+        prefs.edit().putLong(KEY_SPEED_LIMIT, bytesPerSec).apply()
+        _speedLimit.value = bytesPerSec
+    }
+
+    /** Simpan tab yang kebuka biar bisa dipulihkan setelah app ditutup. */
+    fun saveTabs(urls: List<String>, activeIndex: Int) {
+        prefs.edit()
+            .putString(KEY_SAVED_TABS, "$activeIndex\n" + urls.joinToString("\n"))
+            .apply()
+    }
+
+    /** Return daftar URL tab dan index tab yang terakhir aktif. */
+    fun loadTabs(): Pair<List<String>, Int> {
+        val raw = prefs.getString(KEY_SAVED_TABS, null) ?: return emptyList<String>() to 0
+        val lines = raw.split('\n')
+        val active = lines.firstOrNull()?.toIntOrNull() ?: 0
+        val urls = lines.drop(1).filter { it.startsWith("http") }
+        return urls to active.coerceIn(0, (urls.size - 1).coerceAtLeast(0))
+    }
+
     fun exportBookmarks(): String {
         val arr = JSONArray()
         _bookmarks.value.forEach { b -> arr.put(JSONObject().put("url", b.url).put("title", b.title)) }
@@ -251,6 +288,9 @@ class SettingsStore private constructor(context: Context) {
         private const val KEY_SEARCH_ENGINE = "search_engine"
         private const val KEY_WIFI_ONLY = "wifi_only"
         private const val KEY_THEME_MODE = "theme_mode"
+        private const val KEY_DESKTOP_HOSTS = "desktop_hosts"
+        private const val KEY_SPEED_LIMIT = "speed_limit"
+        private const val KEY_SAVED_TABS = "saved_tabs"
 
         @Volatile
         private var instance: SettingsStore? = null

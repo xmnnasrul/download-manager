@@ -1,9 +1,12 @@
 package com.down.app.ui
 
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.view.ViewGroup
 import android.webkit.WebView
+import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
@@ -40,13 +43,20 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.ContentCopy
+import androidx.compose.material.icons.rounded.ContentPaste
+import androidx.compose.material.icons.rounded.DesktopWindows
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.History
+import androidx.compose.material.icons.rounded.KeyboardArrowDown
+import androidx.compose.material.icons.rounded.KeyboardArrowUp
 import androidx.compose.material.icons.rounded.Language
 import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.MusicNote
+import androidx.compose.material.icons.rounded.OpenInNew
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Star
 import androidx.compose.material.icons.rounded.VisibilityOff
 import androidx.compose.material3.Badge
@@ -66,6 +76,7 @@ import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.ListItem
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -126,6 +137,7 @@ fun BrowserScreen(viewModel: BrowserViewModel) {
     var mediaFilter by remember { mutableStateOf<MediaKind?>(null) }
     var previewItem by remember { mutableStateOf<MediaItem?>(null) }
     var addressFocused by remember { mutableStateOf(false) }
+    var findQuery by remember { mutableStateOf("") }
     val focusManager = LocalFocusManager.current
     val context = LocalContext.current
     val bookmarkFlow = remember { com.down.app.data.SettingsStore.get(context) }
@@ -261,6 +273,43 @@ fun BrowserScreen(viewModel: BrowserViewModel) {
                         onClick = { showMenu = false; showBookmarks = true },
                     )
                     DropdownMenuItem(
+                        text = { Text("Cari di halaman") },
+                        leadingIcon = { Icon(Icons.Rounded.Search, contentDescription = null) },
+                        onClick = { showMenu = false; findQuery = ""; viewModel.showFind() },
+                    )
+                    DropdownMenuItem(
+                        text = {
+                            Text(
+                                if (ui.desktopMode) "Mode HP di situs ini"
+                                else "Mode desktop di situs ini"
+                            )
+                        },
+                        leadingIcon = { Icon(Icons.Rounded.DesktopWindows, contentDescription = null) },
+                        onClick = { showMenu = false; viewModel.toggleDesktopForActiveSite() },
+                    )
+                    DropdownMenuItem(
+                        text = { Text("Unduh dari clipboard") },
+                        leadingIcon = { Icon(Icons.Rounded.ContentPaste, contentDescription = null) },
+                        onClick = {
+                            showMenu = false
+                            val clipboard =
+                                context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                            val text = clipboard?.primaryClip
+                                ?.takeIf { it.itemCount > 0 }
+                                ?.getItemAt(0)?.text?.toString()
+                            if (text.isNullOrBlank()) {
+                                Toast.makeText(context, "Clipboard kosong", Toast.LENGTH_SHORT).show()
+                            } else {
+                                viewModel.handleClipboardUrl(text)
+                            }
+                        },
+                    )
+                    DropdownMenuItem(
+                        text = { Text("${ui.blocked} iklan diblok di halaman ini") },
+                        enabled = false,
+                        onClick = {},
+                    )
+                    DropdownMenuItem(
                         text = {
                             Text(
                                 if (ui.whitelisted) "Aktifkan adblock di situs ini"
@@ -287,6 +336,42 @@ fun BrowserScreen(viewModel: BrowserViewModel) {
                     .height(3.dp),
                 trackColor = MaterialTheme.colorScheme.surfaceVariant,
             )
+        }
+
+        if (ui.findVisible) {
+            Row(
+                Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 8.dp, vertical = 2.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                OutlinedTextField(
+                    value = findQuery,
+                    onValueChange = {
+                        findQuery = it
+                        viewModel.findInPage(it)
+                    },
+                    singleLine = true,
+                    placeholder = { Text("Cari di halaman") },
+                    textStyle = MaterialTheme.typography.bodyMedium,
+                    modifier = Modifier.weight(1f),
+                )
+                Text(
+                    ui.findResult,
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(horizontal = 6.dp),
+                )
+                IconButton(onClick = { viewModel.findNext(false) }) {
+                    Icon(Icons.Rounded.KeyboardArrowUp, contentDescription = "Sebelumnya")
+                }
+                IconButton(onClick = { viewModel.findNext(true) }) {
+                    Icon(Icons.Rounded.KeyboardArrowDown, contentDescription = "Berikutnya")
+                }
+                IconButton(onClick = { viewModel.hideFind() }) {
+                    Icon(Icons.Rounded.Close, contentDescription = "Tutup pencarian")
+                }
+            }
         }
 
         Box(Modifier.weight(1f).fillMaxWidth()) {
@@ -463,6 +548,86 @@ fun BrowserScreen(viewModel: BrowserViewModel) {
             onRemove = { url -> bookmarkFlow.removeBookmark(url) },
             onDismiss = { showBookmarks = false },
         )
+    }
+
+    ui.qualityPrompt?.let { prompt ->
+        ModalBottomSheet(onDismissRequest = { viewModel.dismissQuality() }) {
+            Column(
+                Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp)
+                    .padding(bottom = 24.dp),
+            ) {
+                Text("Pilih kualitas", style = MaterialTheme.typography.titleMedium)
+                Text(
+                    prompt.item.title,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Spacer(Modifier.height(8.dp))
+                prompt.options.forEach { option ->
+                    ListItem(
+                        headlineContent = { Text(option.label) },
+                        leadingContent = {
+                            Icon(Icons.Rounded.Download, contentDescription = null)
+                        },
+                        modifier = Modifier.clickable { viewModel.chooseQuality(option) },
+                    )
+                }
+            }
+        }
+    }
+
+    ui.longPress?.let { info ->
+        ModalBottomSheet(onDismissRequest = { viewModel.dismissLongPress() }) {
+            Column(
+                Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp)
+                    .padding(bottom = 24.dp),
+            ) {
+                Text(
+                    info.url,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 3,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Spacer(Modifier.height(8.dp))
+                ListItem(
+                    headlineContent = { Text("Buka di tab baru") },
+                    leadingContent = {
+                        Icon(Icons.Rounded.OpenInNew, contentDescription = null)
+                    },
+                    modifier = Modifier.clickable { viewModel.openLongPressInNewTab() },
+                )
+                if (info.downloadable) {
+                    ListItem(
+                        headlineContent = {
+                            Text(if (info.isImage) "Unduh gambar" else "Unduh tautan")
+                        },
+                        leadingContent = {
+                            Icon(Icons.Rounded.Download, contentDescription = null)
+                        },
+                        modifier = Modifier.clickable { viewModel.downloadLongPress() },
+                    )
+                }
+                ListItem(
+                    headlineContent = { Text("Salin tautan") },
+                    leadingContent = {
+                        Icon(Icons.Rounded.ContentCopy, contentDescription = null)
+                    },
+                    modifier = Modifier.clickable {
+                        val clipboard =
+                            context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                        clipboard?.setPrimaryClip(ClipData.newPlainText("link", info.url))
+                        viewModel.dismissLongPress()
+                    },
+                )
+            }
+        }
     }
 }
 

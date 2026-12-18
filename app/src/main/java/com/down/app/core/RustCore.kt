@@ -46,6 +46,9 @@ object RustCore {
     external fun nativeDownloadClose(handle: Long): Long
 
     @JvmStatic
+    external fun nativeSetSpeedLimit(bytesPerSec: Long)
+
+    @JvmStatic
     external fun nativeHlsCreate(playlistUrl: String, outPath: String, userAgent: String, referer: String): Long
 
     @JvmStatic

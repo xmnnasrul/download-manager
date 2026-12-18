@@ -59,6 +59,8 @@ class DownloadService : Service() {
                     )
                 }
             }
+            ACTION_PAUSE_ALL -> DownloadRepository.get(this).pauseAll()
+            ACTION_RESUME_ALL -> DownloadRepository.get(this).resumeAll()
         }
         return START_NOT_STICKY
     }
@@ -135,6 +137,25 @@ class DownloadService : Service() {
             .setOngoing(true)
             .setOnlyAlertOnce(true)
             .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)
+        val flags = PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        builder.addAction(
+            android.R.drawable.ic_media_pause,
+            "Jeda semua",
+            PendingIntent.getService(
+                this, 10,
+                Intent(this, DownloadService::class.java).setAction(ACTION_PAUSE_ALL),
+                flags,
+            ),
+        )
+        builder.addAction(
+            android.R.drawable.ic_media_play,
+            "Lanjut semua",
+            PendingIntent.getService(
+                this, 11,
+                Intent(this, DownloadService::class.java).setAction(ACTION_RESUME_ALL),
+                flags,
+            ),
+        )
         if (total > 0) {
             builder.setProgress(100, ((progress * 100) / total).toInt(), false)
         } else {
@@ -154,6 +175,8 @@ class DownloadService : Service() {
 
         const val ACTION_ENQUEUE = "com.down.app.action.ENQUEUE"
         const val ACTION_ENQUEUE_LOCAL = "com.down.app.action.ENQUEUE_LOCAL"
+        const val ACTION_PAUSE_ALL = "com.down.app.action.PAUSE_ALL"
+        const val ACTION_RESUME_ALL = "com.down.app.action.RESUME_ALL"
         const val EXTRA_URL = "url"
         const val EXTRA_PAGE_URL = "page_url"
         const val EXTRA_TITLE = "title"

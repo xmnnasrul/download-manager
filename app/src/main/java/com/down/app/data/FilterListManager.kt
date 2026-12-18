@@ -30,8 +30,9 @@ class FilterListManager private constructor(private val context: Context) {
         scope.launch {
             val text = if (cacheFile.exists()) cacheFile.readText() else bundledRules()
             apply(text)
+            // Filter list cepat basi, jadi dicek ulang tiap 24 jam.
             val fresh = cacheFile.exists() &&
-                System.currentTimeMillis() - settings.lastFilterUpdate.value < 7L * 24 * 3600 * 1000
+                System.currentTimeMillis() - settings.lastFilterUpdate.value < 24L * 3600 * 1000
             if (!fresh) update(force = true)
         }
     }

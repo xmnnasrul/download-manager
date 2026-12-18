@@ -55,8 +55,25 @@ fn fetch_bytes(client: &Client, url: &str) -> Result<Vec<u8>, String> {
     Ok(resp.bytes().map_err(|e| e.to_string())?.to_vec())
 }
 
+/// Fetch dengan retry dan backoff eksponensial buat gangguan jaringan sesaat.
+fn fetch_bytes_retry(client: &Client, url: &str) -> Result<Vec<u8>, String> {
+    let mut last = String::new();
+    for attempt in 0..3u32 {
+        match fetch_bytes(client, url) {
+            Ok(data) => return Ok(data),
+            Err(e) => {
+                last = e;
+                if attempt < 2 {
+                    std::thread::sleep(Duration::from_millis(500 << attempt));
+                }
+            }
+        }
+    }
+    Err(last)
+}
+
 fn fetch_text(client: &Client, url: &str) -> Result<String, String> {
-    let bytes = fetch_bytes(client, url)?;
+    let bytes = fetch_bytes_retry(client, url)?;
     Ok(String::from_utf8_lossy(&bytes).to_string())
 }
 
@@ -251,9 +268,9 @@ pub fn create(playlist_url: &str, out_path: &str, ua: &str, referer: &str) -> Re
 
     if start_idx == 0 {
         if let Some(map) = &playlist.map_url {
-            let mut data = fetch_bytes(&client, map)?;
+            let mut data = fetch_bytes_retry(&client, map)?;
             if let Some(key) = &playlist.map_key {
-                let key_bytes = fetch_bytes(&client, &key.uri)?;
+                let key_bytes = fetch_bytes_retry(&client, &key.uri)?;
                 if key_bytes.len() == 16 {
                     let iv = key.iv.unwrap_or([0u8; 16]);
                     if let Ok(pt) = decrypt(&data, &key_bytes, iv) {
@@ -294,7 +311,11 @@ pub fn media_type(handle: i64) -> &'static str {
     }
 }
 
-/// Unduh satu segmen. Return byte yang ditulis, 0 kalau selesai, -1 kalau error.
+/// Berapa segmen diunduh barengan per panggilan `next`.
+const PARALLEL_SEGMENTS: usize = 4;
+
+/// Unduh satu batch segmen secara paralel, lalu tulis berurutan.
+/// Return byte yang ditulis, 0 kalau selesai, -1 kalau error.
 pub fn next(handle: i64) -> i64 {
     let mut map = handles().lock().unwrap();
     let Some(h) = map.get_mut(&handle) else {
@@ -303,42 +324,62 @@ pub fn next(handle: i64) -> i64 {
     if h.idx >= h.segments.len() {
         return 0;
     }
-    let (seg_url, seg_key, seg_seq) = {
-        let s = &h.segments[h.idx];
-        (s.url.clone(), s.key.clone(), s.seq)
-    };
-    let mut data = match fetch_bytes(&h.client, &seg_url) {
-        Ok(d) => d,
-        Err(_) => return -1,
-    };
-    if let Some(key) = seg_key {
-        let key_bytes = if let Some(k) = h.key_cache.get(&key.uri) {
-            k.clone()
-        } else {
-            match fetch_bytes(&h.client, &key.uri) {
-                Ok(k) => {
-                    h.key_cache.insert(key.uri.clone(), k.clone());
-                    k
-                }
-                Err(_) => return -1,
-            }
-        };
-        if key_bytes.len() != 16 {
-            return -1;
+    let count = PARALLEL_SEGMENTS.min(h.segments.len() - h.idx);
+    let batch: Vec<Segment> = h.segments[h.idx..h.idx + count].to_vec();
+    let client = h.client.clone();
+
+    // Fetch paralel dulu, simpan sesuai urutan. Penulisan tetap berurutan
+    // supaya hasil gabungannya sama persis dengan playlist.
+    let mut fetched: Vec<Result<Vec<u8>, String>> = Vec::with_capacity(count);
+    std::thread::scope(|scope| {
+        let mut joins = Vec::with_capacity(count);
+        for seg in &batch {
+            let client = &client;
+            joins.push(scope.spawn(move || fetch_bytes_retry(client, &seg.url)));
         }
-        let iv = key.iv.unwrap_or_else(|| seq_iv(seg_seq));
-        data = match decrypt(&data, &key_bytes, iv) {
-            Ok(d) => d,
+        for join in joins {
+            fetched.push(join.join().unwrap_or_else(|_| Err("thread panic".into())));
+        }
+    });
+
+    let mut total_written = 0i64;
+    for (i, seg) in batch.iter().enumerate() {
+        let mut data = match &fetched[i] {
+            Ok(d) => d.clone(),
             Err(_) => return -1,
         };
+        if let Some(key) = &seg.key {
+            let key_bytes = if let Some(k) = h.key_cache.get(&key.uri) {
+                k.clone()
+            } else {
+                match fetch_bytes_retry(&client, &key.uri) {
+                    Ok(k) => {
+                        h.key_cache.insert(key.uri.clone(), k.clone());
+                        k
+                    }
+                    Err(_) => return -1,
+                }
+            };
+            if key_bytes.len() != 16 {
+                return -1;
+            }
+            let iv = key.iv.unwrap_or_else(|| seq_iv(seg.seq));
+            data = match decrypt(&data, &key_bytes, iv) {
+                Ok(d) => d,
+                Err(_) => return -1,
+            };
+        }
+        if h.out.write_all(&data).is_err() {
+            return -1;
+        }
+        h.written += data.len() as u64;
+        h.idx += 1;
+        total_written += data.len() as i64;
+        crate::download::throttle(data.len() as u64);
+        let _ = std::fs::write(&h.progress_file, format!("{}\n{}", h.playlist_url, h.idx));
     }
-    if h.out.write_all(&data).is_err() {
-        return -1;
-    }
-    h.written += data.len() as u64;
-    h.idx += 1;
-    let _ = std::fs::write(&h.progress_file, format!("{}\n{}", h.playlist_url, h.idx));
-    data.len() as i64
+    // Minimal 1 biar pemanggil nggak salah kira selesai saat segmen kosong.
+    total_written.max(1)
 }
 
 pub fn segments(handle: i64) -> i64 {
@@ -440,6 +481,38 @@ mod tests {
     fn parses_iv_hex() {
         assert_eq!(parse_iv("0x000102030405060708090a0b0c0d0e0f").unwrap()[1], 1);
         assert!(parse_iv("0xZZ").is_none());
+    }
+
+    #[test]
+    fn parallel_segments_keep_playlist_order() {
+        // 10 segmen, masing-masing isinya beda. Batch paralel harus tetap
+        // ditulis sesuai urutan playlist.
+        let mut playlist = String::from("#EXTM3U\n");
+        let mut routes = vec![("/many.m3u8".to_string(), Vec::new())];
+        for i in 0..10u8 {
+            playlist.push_str(&format!("#EXTINF:1,\ns{i}.ts\n"));
+            routes.push((format!("/s{i}.ts"), vec![i; 500 + i as usize]));
+        }
+        routes[0].1 = playlist.into_bytes();
+        let addr = crate::test_util::serve(routes);
+        let dir = std::env::temp_dir().join(format!("hls_par_test_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("out.ts");
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(format!("{}.progress", path.display()));
+
+        let url = format!("http://{}/many.m3u8", addr);
+        let handle = create(&url, path.to_str().unwrap(), "down-test", "").unwrap();
+        assert_eq!(segments(handle), 10);
+        while next(handle) > 0 {}
+        assert_eq!(done(handle), 10);
+        close(handle);
+
+        let result = std::fs::read(&path).unwrap();
+        let expected: Vec<u8> = (0..10u8)
+            .flat_map(|i| std::iter::repeat(i).take(500 + i as usize))
+            .collect();
+        assert_eq!(result, expected);
     }
 
     #[test]

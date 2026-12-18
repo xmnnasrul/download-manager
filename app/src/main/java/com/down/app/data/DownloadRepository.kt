@@ -18,8 +18,12 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -41,6 +45,7 @@ class DownloadRepository private constructor(private val context: Context) {
     val items: StateFlow<List<DownloadItem>> = _items.asStateFlow()
 
     private val jobs = ConcurrentHashMap<Long, kotlinx.coroutines.Job>()
+    private val autoRetries = ConcurrentHashMap<Long, Int>()
     private val nextId = AtomicLong(System.currentTimeMillis())
     private val semaphore = Semaphore(2)
     private val connectivity = context.getSystemService(ConnectivityManager::class.java)
@@ -73,7 +78,7 @@ class DownloadRepository private constructor(private val context: Context) {
 
     private fun tempFile(id: Long) = File(tempDir(), "$id.part")
 
-    fun enqueue(media: MediaItem): Long {
+    fun enqueue(media: MediaItem, dashVideoIndex: Int? = null): Long {
         val id = nextId.incrementAndGet()
         val isDash = media.url.contains(".mpd", true)
         val rawTitle = media.title.ifBlank { fileNameFromUrl(media.url) }
@@ -88,6 +93,7 @@ class DownloadRepository private constructor(private val context: Context) {
             isHls = isHls,
             isDash = isDash,
             status = DownloadStatus.QUEUED,
+            dashVideoIndex = dashVideoIndex,
         )
         _items.update { it + item }
         jobs[id] = scope.launch { process(id) }
@@ -144,6 +150,34 @@ class DownloadRepository private constructor(private val context: Context) {
                 throw ce
             } catch (t: Throwable) {
                 fail(id, t.message ?: "Error nggak dikenal")
+            }
+        }
+        maybeAutoRetry(id)
+    }
+
+    /**
+     * Gangguan jaringan sesaat dicoba ulang otomatis dengan backoff.
+     * Error yang pasti (DRM, manifest rusak, storage) nggak diulang.
+     */
+    private fun maybeAutoRetry(id: Long) {
+        val item = find(id) ?: return
+        if (item.status != DownloadStatus.FAILED) return
+        val message = item.error.orEmpty()
+        if (PERMANENT_ERRORS.any { message.contains(it, true) }) return
+        val attempt = autoRetries[id] ?: 0
+        if (attempt >= MAX_AUTO_RETRY) return
+        autoRetries[id] = attempt + 1
+        update(id) {
+            it.copy(
+                status = DownloadStatus.QUEUED,
+                error = "Koneksi bermasalah, coba lagi otomatis (${attempt + 1}/$MAX_AUTO_RETRY)",
+            )
+        }
+        scope.launch {
+            delay(1000L * (attempt + 1) * (attempt + 1))
+            // Cek lagi setelah delay: user bisa pause/resume selama nunggu.
+            if (find(id)?.status == DownloadStatus.QUEUED && jobs[id]?.isActive != true) {
+                jobs[id] = launch { process(id) }
             }
         }
     }
@@ -204,6 +238,8 @@ class DownloadRepository private constructor(private val context: Context) {
         try {
             val segments = RustCore.nativeHlsSegments(handle)
             update(id) { it.copy(segmentsTotal = segments) }
+            var lastTick = 0L
+            var lastBytes = 0L
             while (true) {
                 currentCoroutineContext().ensureActive()
                 val n = RustCore.nativeHlsNext(handle)
@@ -217,7 +253,16 @@ class DownloadRepository private constructor(private val context: Context) {
                 }
                 val done = RustCore.nativeHlsDone(handle)
                 val bytes = RustCore.nativeHlsProgress(handle)
-                update(id) { it.copy(progress = bytes, segmentsDone = done) }
+                val now = SystemClock.elapsedRealtime()
+                var speed = 0L
+                if (lastTick != 0L && now > lastTick) {
+                    speed = (bytes - lastBytes) * 1000 / (now - lastTick)
+                }
+                if (now - lastTick > 400) {
+                    lastTick = now
+                    lastBytes = bytes
+                }
+                update(id) { it.copy(progress = bytes, segmentsDone = done, speed = speed) }
             }
         } finally {
             RustCore.nativeHlsClose(handle)
@@ -245,7 +290,7 @@ class DownloadRepository private constructor(private val context: Context) {
         }
         manifestFile.delete()
 
-        val video = manifest.video
+        val video = manifest.videoOptions.getOrNull(item.dashVideoIndex ?: -1) ?: manifest.video
         val audio = manifest.audio
         if (video == null && audio == null) {
             fail(
@@ -276,6 +321,20 @@ class DownloadRepository private constructor(private val context: Context) {
 
         var done = 0L
         var bytes = 0L
+        var lastTick = 0L
+        var lastBytes = 0L
+        fun report() {
+            val now = SystemClock.elapsedRealtime()
+            var speed = 0L
+            if (lastTick != 0L && now > lastTick) {
+                speed = (bytes - lastBytes) * 1000 / (now - lastTick)
+            }
+            if (now - lastTick > 400) {
+                lastTick = now
+                lastBytes = bytes
+            }
+            update(id) { it.copy(segmentsDone = done, progress = bytes, speed = speed) }
+        }
         for (track in tracks) {
             val prefix = if (track.kind == DashKind.VIDEO) "v" else "a"
             val parts = mutableListOf<File>()
@@ -288,18 +347,28 @@ class DownloadRepository private constructor(private val context: Context) {
                 parts += file
                 done++
                 bytes += file.length()
-                update(id) { it.copy(segmentsDone = done, progress = bytes) }
+                report()
             }
-            track.segmentUrls.forEachIndexed { index, url ->
-                val file = File(dir, "$prefix-${"%05d".format(index)}.m4s")
-                if (!fetchSegment(url, file, referer)) {
-                    fail(id, "Segmen DASH gagal diunduh")
-                    return
+            // Beberapa segmen sekaligus, hasil tetap disusun sesuai urutan.
+            for (chunk in track.segmentUrls.withIndex().chunked(DASH_PARALLEL)) {
+                val results = coroutineScope {
+                    chunk.map { (index, url) ->
+                        async(Dispatchers.IO) {
+                            val file = File(dir, "$prefix-${"%05d".format(index)}.m4s")
+                            if (fetchSegment(url, file, referer)) file else null
+                        }
+                    }.awaitAll()
                 }
-                parts += file
-                done++
-                bytes += file.length()
-                update(id) { it.copy(segmentsDone = done, progress = bytes) }
+                for (file in results) {
+                    if (file == null) {
+                        fail(id, "Segmen DASH gagal diunduh")
+                        return
+                    }
+                    parts += file
+                    done++
+                    bytes += file.length()
+                }
+                report()
             }
             val merged = File(dir, "$prefix-merged.mp4")
             if (!Mp4Muxer.concat(parts, merged)) {
@@ -436,18 +505,26 @@ class DownloadRepository private constructor(private val context: Context) {
     }
 
     fun pause(id: Long) {
-        jobs[id]?.cancel()
+        val job = jobs[id]
+        if (job != null && job.isActive) {
+            job.cancel()
+        } else {
+            // Nggak ada job aktif (mis. lagi jeda sebelum retry): tandai manual.
+            update(id) { if (it.status == DownloadStatus.QUEUED) it.copy(status = DownloadStatus.PAUSED) else it }
+        }
     }
 
     fun resume(id: Long) {
         val item = find(id) ?: return
         if (item.status == DownloadStatus.DONE || item.status == DownloadStatus.RUNNING) return
+        autoRetries.remove(id)
         update(id) { it.copy(status = DownloadStatus.QUEUED, error = null) }
         jobs[id] = scope.launch { process(id) }
         ensureService()
     }
 
     fun retry(id: Long) {
+        autoRetries.remove(id)
         update(id) { it.copy(status = DownloadStatus.QUEUED, error = null) }
         val item = find(id) ?: return
         if (item.status == DownloadStatus.QUEUED) {
@@ -456,8 +533,21 @@ class DownloadRepository private constructor(private val context: Context) {
         }
     }
 
+    fun pauseAll() {
+        _items.value
+            .filter { it.status == DownloadStatus.RUNNING || it.status == DownloadStatus.QUEUED }
+            .forEach { pause(it.id) }
+    }
+
+    fun resumeAll() {
+        _items.value
+            .filter { it.status == DownloadStatus.PAUSED || it.status == DownloadStatus.FAILED }
+            .forEach { resume(it.id) }
+    }
+
     fun remove(id: Long) {
         val job = jobs.remove(id)
+        autoRetries.remove(id)
         _items.update { list -> list.filterNot { it.id == id } }
         scope.launch {
             job?.cancelAndJoin()
@@ -561,6 +651,13 @@ class DownloadRepository private constructor(private val context: Context) {
     companion object {
         const val USER_AGENT =
             "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Mobile Safari/537.36"
+
+        private const val MAX_AUTO_RETRY = 2
+        private const val DASH_PARALLEL = 4
+        private val PERMANENT_ERRORS = listOf(
+            "DRM", "tidak valid", "Playlist kosong", "folder Download",
+            "Tidak ada track", "penuh",
+        )
 
         @Volatile
         private var instance: DownloadRepository? = null

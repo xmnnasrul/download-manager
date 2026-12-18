@@ -24,6 +24,8 @@ data class DashManifest(
     val audio: DashTrack?,
     val drmBlocked: Boolean,
     val durationMs: Long,
+    /** Semua representasi video, terbaik dulu - buat pemilihan kualitas. */
+    val videoOptions: List<DashTrack> = emptyList(),
 )
 
 /** Node XML sederhana biar interpretasi MPD gampang dibaca dan dites. */
@@ -258,10 +260,14 @@ internal fun parseDashManifest(parser: XmlPullParser, manifestUrl: String): Dash
         }
     }
 
+    val videoOptions = videos.sortedWith(
+        compareByDescending<DashTrack> { it.height }.thenByDescending { it.bandwidth },
+    )
     return DashManifest(
-        video = videos.maxWithOrNull(compareBy({ it.height }, { it.bandwidth })),
+        video = videoOptions.firstOrNull(),
         audio = audios.maxByOrNull { it.bandwidth },
         drmBlocked = sawDrm && videos.isEmpty() && audios.isEmpty(),
         durationMs = mpdDuration,
+        videoOptions = videoOptions,
     )
 }

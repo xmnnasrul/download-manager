@@ -6,14 +6,19 @@ Buka situs kayak browser biasa, dan kalau ada video yang nggak punya tombol down
 
 ## Fitur
 
-- **Browser**: banyak tab, tab incognito, riwayat, bookmark.
+- **Browser**: banyak tab, tab incognito, riwayat, bookmark, tab dipulihkan setelah app ditutup,
+  cari di halaman, mode desktop per situs, long-press link buat buka tab baru / unduh / salin,
+  dan unduh langsung dari clipboard.
 - **Incognito terisolasi**: tab incognito jalan di proses terpisah dengan direktori data WebView sendiri - cookie, cache, dan storage-nya terpisah dari sesi normal, dan dibersihkan saat ditutup.
 - **Tampilan**: mode terang, gelap, atau ikut sistem - bisa diganti kapan aja dari Setelan.
-- **Adblock**: filter EasyList + EasyPrivacy + ABPindo, bisa update sendiri, whitelist per situs, element hiding. Semua matching jalan di Rust (`adblock-rust`).
+- **Adblock**: filter EasyList + EasyPrivacy + ABPindo, update otomatis tiap 24 jam, whitelist per situs, element hiding. Semua matching jalan di Rust (`adblock-rust`).
 - **Sniffing media**: video langsung (mp4/webm), HLS (m3u8), DASH (mpd), gambar, audio, plus tangkapan `blob:`/MSE lewat hook JavaScript.
 - **Extractor YouTube**: halaman watch YouTube diisi otomatis ke daftar media selama YouTube mengirim URL format langsung.
-- **Download manager**: antrean, pause/resume, background service + notifikasi, progres per segmen.
-- **HLS & DASH downloader**: segmen diunduh berurutan dengan resume, HLS dukung AES-128 (bukan DRM). DASH memilih video/audio terbaik lalu di-mux jadi MP4. Hasil HLS digabung jadi `.ts`/`.mp4`.
+- **Download manager**: antrean, pause/resume, retry otomatis dengan backoff, batas kecepatan,
+  background service + notifikasi dengan aksi jeda/lanjut semua, progres per segmen.
+- **HLS & DASH downloader**: segmen diunduh paralel (beberapa sekaligus) lalu disusun sesuai urutan,
+  dengan resume. HLS dukung AES-128 (bukan DRM). DASH memilih video/audio terbaik lalu di-mux jadi
+  MP4. Hasil HLS digabung jadi `.ts`/`.mp4`. Kualitas (resolusi) bisa dipilih sebelum unduh.
 - **Simpan ke folder Download/Down** via MediaStore (Android 10+) atau path langsung (Android 9).
 
 ## Arsitektur

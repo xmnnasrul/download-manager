@@ -43,6 +43,8 @@ class DashManifestTest {
         assertEquals("https://cdn.example.com/video/v/v2/1.m4s", video.segmentUrls.first())
         assertEquals("https://cdn.example.com/video/a/a2/1.m4s", audio.segmentUrls.first())
         assertEquals(6000, manifest.durationMs)
+        // Pilihan kualitas: dua representasi video, terbaik dulu.
+        assertEquals(listOf(720, 360), manifest.videoOptions.map { it.height })
     }
 
     @Test

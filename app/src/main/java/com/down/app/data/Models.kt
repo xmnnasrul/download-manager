@@ -32,6 +32,8 @@ data class DownloadItem(
     val isHls: Boolean = false,
     val isDash: Boolean = false,
     val waitingForWifi: Boolean = false,
+    /** Representasi video DASH yang dipilih user, null = otomatis yang terbaik. */
+    val dashVideoIndex: Int? = null,
 )
 
 data class HistoryEntry(val url: String, val title: String, val timestamp: Long)

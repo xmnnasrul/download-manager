@@ -226,6 +226,15 @@ pub extern "system" fn Java_com_down_app_core_RustCore_nativeDownloadClose(
 }
 
 #[no_mangle]
+pub extern "system" fn Java_com_down_app_core_RustCore_nativeSetSpeedLimit(
+    _env: JNIEnv,
+    _class: JClass,
+    bytes_per_sec: jlong,
+) {
+    guarded((), || download::set_speed_limit(bytes_per_sec.max(0) as u64))
+}
+
+#[no_mangle]
 pub extern "system" fn Java_com_down_app_core_RustCore_nativeHlsCreate(
     mut env: JNIEnv,
     _class: JClass,

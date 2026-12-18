@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use reqwest::blocking::{Client, Response};
 use reqwest::header::{CONTENT_RANGE, RANGE, REFERER};
@@ -45,6 +45,48 @@ pub struct DlHandle {
 
 static HANDLES: OnceLock<Mutex<HashMap<i64, DlHandle>>> = OnceLock::new();
 static NEXT_ID: AtomicI64 = AtomicI64::new(1);
+
+/// Batas kecepatan global dalam byte/detik. 0 = tanpa batas.
+static SPEED_LIMIT: AtomicU64 = AtomicU64::new(0);
+static THROTTLE: OnceLock<Mutex<(Instant, u64)>> = OnceLock::new();
+
+pub fn set_speed_limit(bytes_per_sec: u64) {
+    SPEED_LIMIT.store(bytes_per_sec, Ordering::Relaxed);
+    if let Some(slot) = THROTTLE.get() {
+        if let Ok(mut state) = slot.lock() {
+            *state = (Instant::now(), 0);
+        }
+    }
+}
+
+/// Tahan thread sebentar supaya rata-rata kecepatan nggak lewat batas.
+/// Dipanggil setelah tiap potong data yang dibaca dari jaringan.
+pub(crate) fn throttle(bytes: u64) {
+    let limit = SPEED_LIMIT.load(Ordering::Relaxed);
+    if limit == 0 {
+        return;
+    }
+    let slot = THROTTLE.get_or_init(|| Mutex::new((Instant::now(), 0)));
+    let sleep_for = {
+        let mut state = slot.lock().unwrap();
+        let now = Instant::now();
+        let elapsed = now.duration_since(state.0).as_secs_f64();
+        if elapsed > 2.0 {
+            *state = (now, 0);
+        }
+        state.1 += bytes;
+        let expected = state.1 as f64 / limit as f64;
+        let elapsed = now.duration_since(state.0).as_secs_f64();
+        if expected > elapsed {
+            Duration::from_secs_f64(expected - elapsed)
+        } else {
+            Duration::ZERO
+        }
+    };
+    if !sleep_for.is_zero() {
+        std::thread::sleep(sleep_for);
+    }
+}
 
 fn handles() -> &'static Mutex<HashMap<i64, DlHandle>> {
     HANDLES.get_or_init(|| Mutex::new(HashMap::new()))
@@ -229,17 +271,22 @@ fn start_parallel(
         let begin = offsets.lock().unwrap()[i];
         let range_end = *range_end;
         threads.push(std::thread::spawn(move || {
-            if begin <= range_end {
+            // Tiap bagian punya retry sendiri: kalau koneksi putus di tengah,
+            // sambung lagi dari posisi terakhir, bukan mengulang dari awal.
+            let mut pos = begin;
+            let mut attempts = 0u32;
+            while pos <= range_end && attempts < 3 && !cancel.load(Ordering::Relaxed) {
                 let mut req = client
                     .get(&url)
-                    .header(RANGE, format!("bytes={}-{}", begin, range_end));
+                    .header(RANGE, format!("bytes={}-{}", pos, range_end));
                 if !referer.is_empty() {
                     req = req.header(REFERER, &referer);
                 }
                 if let Ok(mut resp) = req.send() {
-                    if resp.status().is_success() {
+                    // Wajib 206: kalau server abaikan Range dan kirim 200,
+                    // isinya dari awal file dan bakal menimpa bagian lain.
+                    if resp.status() == StatusCode::PARTIAL_CONTENT {
                         let mut buf = vec![0u8; 64 * 1024];
-                        let mut pos = begin;
                         loop {
                             if cancel.load(Ordering::Relaxed) {
                                 break;
@@ -253,11 +300,19 @@ fn start_parallel(
                                     pos += n as u64;
                                     written.fetch_add(n as u64, Ordering::Relaxed);
                                     offsets.lock().unwrap()[i] = pos;
+                                    throttle(n as u64);
                                 }
                                 Err(_) => break,
                             }
                         }
                     }
+                }
+                if pos > range_end {
+                    break;
+                }
+                attempts += 1;
+                if attempts < 3 {
+                    std::thread::sleep(Duration::from_millis(500 << (attempts - 1)));
                 }
             }
             done.fetch_add(1, Ordering::SeqCst);
@@ -308,6 +363,7 @@ pub fn next(handle: i64, max_bytes: i64) -> i64 {
                         return -1;
                     }
                     *written += n as u64;
+                    throttle(n as u64);
                     *written as i64
                 }
                 Err(_) => -1,

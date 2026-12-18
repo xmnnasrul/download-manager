@@ -53,6 +53,7 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.down.app.core.RustCore
 import com.down.app.data.DownloadRepository
 import com.down.app.data.FilterListManager
 import com.down.app.data.SettingsStore
@@ -79,6 +80,7 @@ fun SettingsScreen() {
     val searchEngine by store.searchEngine.collectAsState()
     val wifiOnly by store.wifiOnly.collectAsState()
     val themeMode by store.themeMode.collectAsState()
+    val speedLimit by store.speedLimit.collectAsState()
 
     var newFilter by remember { mutableStateOf("") }
     var uaDraft by remember { mutableStateOf(store.userAgent) }
@@ -224,6 +226,26 @@ fun SettingsScreen() {
                     DownloadRepository.get(context).kick()
                 },
             )
+
+            Text("Batas kecepatan unduh", style = MaterialTheme.typography.titleSmall)
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                listOf(
+                    0L to "Tanpa batas",
+                    1L to "1 MB/s",
+                    2L to "2 MB/s",
+                    5L to "5 MB/s",
+                ).forEach { (mbps, label) ->
+                    val bytes = mbps * 1024 * 1024
+                    FilterChip(
+                        selected = speedLimit == bytes,
+                        onClick = {
+                            store.setSpeedLimit(bytes)
+                            RustCore.nativeSetSpeedLimit(bytes)
+                        },
+                        label = { Text(label) },
+                    )
+                }
+            }
 
             Text("User agent", style = MaterialTheme.typography.titleSmall)
             Row(verticalAlignment = Alignment.CenterVertically) {

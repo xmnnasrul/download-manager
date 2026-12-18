@@ -56,3 +56,38 @@
 - [x] Status antrean Wi-Fi tidak jelas - sekarang pill "Nunggu Wi-Fi" dan antrean
       dicek ulang saat setelan diubah
 - [x] Intent link yang masuk tidak pindah ke layar Browser
+
+## Batch saran fitur
+
+### Sudah dikerjakan
+
+- [x] Retry otomatis dengan backoff: segmen HLS, tiap bagian range di Rust, plus retry antrean di Kotlin
+- [x] Segmen HLS diunduh paralel (4 sekaligus) lalu ditulis berurutan - test integritas urutan lulus
+- [x] Segmen DASH diunduh paralel (4 sekaligus), hasil tetap disusun sesuai urutan
+- [x] Pilih kualitas sebelum unduh: varian HLS dan representasi video DASH
+- [x] Batas kecepatan unduh global (throttle di Rust, berlaku buat semua koneksi paralel)
+- [x] Aksi notifikasi: jeda semua / lanjut semua
+- [x] Pulihkan tab setelah app ditutup
+- [x] Cari di halaman
+- [x] Mode desktop per situs
+- [x] Long-press link: buka tab baru, unduh tautan/gambar, salin tautan
+- [x] Unduh dari clipboard
+- [x] Statistik iklan diblok per halaman di menu
+- [x] FLAG_SECURE di incognito (screenshot dan recent-apps preview dicegah)
+- [x] Filter list dicek ulang tiap 24 jam
+
+Verifikasi: build debug + release sukses; 11 test Rust lulus; 11 test Kotlin lulus
+(8 DASH + 3 varian HLS). Uji runtime di emulator belum bisa dilakukan di environment
+build ini karena KVM tidak tersedia.
+
+### Belum dikerjakan
+
+- [ ] Unduh subtitle (rendition SUBTITLES) jadi `.srt` atau disisipkan ke MP4
+- [ ] Mode audio-only (M4A/MP3)
+- [ ] Prioritas antrean (naik/turun posisi)
+- [ ] Bookmark per folder
+- [ ] Reader mode
+- [ ] Jadwal unduhan
+- [ ] Paksa mode gelap di halaman web
+- [ ] Widget / shortcut cepat, scan QR
+- [ ] Ekspor riwayat CSV, gesture ganti tab

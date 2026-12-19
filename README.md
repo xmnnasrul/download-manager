@@ -122,7 +122,7 @@ di HP sendiri:
 
 1. Aktifkan Developer options dan USB debugging, lalu sambungkan HP.
 2. Instal lewat adb, yang biasanya nggak kena blokir instal:
-   `adb install -r dist/down-0.1.0-release.apk`
+   `adb install -r dist/down-release.apk`
 3. Kalau dari file manager masih diblok: buka Play Store > foto profil > Play Protect >
    matikan "Scan apps with Play Protect" sementara, instal, lalu nyalakan lagi.
 4. Di Android versi baru yang punya verifikasi developer, izinkan instal dari sumber

@@ -4,6 +4,7 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import android.net.Uri
 import android.view.ViewGroup
 import android.webkit.WebView
 import android.widget.Toast
@@ -24,14 +25,16 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
-import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
@@ -48,6 +51,7 @@ import androidx.compose.material.icons.rounded.ContentPaste
 import androidx.compose.material.icons.rounded.DesktopWindows
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.History
+import androidx.compose.material.icons.rounded.Image
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.KeyboardArrowUp
 import androidx.compose.material.icons.rounded.Language
@@ -111,11 +115,14 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.media3.common.MediaItem as Media3Item
+import androidx.media3.common.PlaybackException
+import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.DefaultHttpDataSource
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.hls.HlsMediaSource
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
+import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.PlayerView
 import coil.compose.AsyncImage
 import com.down.app.IncognitoActivity
@@ -796,13 +803,7 @@ private fun MediaRow(
                 overflow = TextOverflow.Ellipsis,
                 style = MaterialTheme.typography.bodyMedium,
             )
-            val label = when (item.kind) {
-                MediaKind.VIDEO -> "Video"
-                MediaKind.STREAM -> if (item.url.contains(".mpd", true)) "Streaming (DASH)" else "Streaming (HLS)"
-                MediaKind.AUDIO -> "Audio"
-                MediaKind.IMAGE -> "Gambar"
-                MediaKind.BLOB -> "Stream (blob)"
-            }
+            val label = mediaKindLabel(item)
             Text(
                 buildString {
                     append(label)
@@ -956,6 +957,20 @@ private fun EmptyHint(icon: ImageVector, title: String, subtitle: String) {
     }
 }
 
+private fun mediaKindLabel(item: MediaItem): String = when (item.kind) {
+    MediaKind.VIDEO -> "Video"
+    MediaKind.STREAM -> if (item.url.contains(".mpd", true)) "Streaming (DASH)" else "Streaming (HLS)"
+    MediaKind.AUDIO -> "Audio"
+    MediaKind.IMAGE -> "Gambar"
+    MediaKind.BLOB -> "Stream (blob)"
+}
+
+private fun mediaKindIcon(item: MediaItem): ImageVector = when (item.kind) {
+    MediaKind.AUDIO -> Icons.Rounded.MusicNote
+    MediaKind.IMAGE -> Icons.Rounded.Image
+    else -> Icons.Rounded.PlayArrow
+}
+
 @Composable
 private fun MediaPreviewDialog(
     item: MediaItem,
@@ -968,13 +983,33 @@ private fun MediaPreviewDialog(
         properties = DialogProperties(usePlatformDefaultWidth = false),
     ) {
         Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.surface) {
-            Column(Modifier.fillMaxSize()) {
+            Column(
+                Modifier
+                    .fillMaxSize()
+                    // Dialog di Android 15+ menggambar sampai bawah navigation bar;
+                    // safeDrawing jaga konten (termasuk tombol unduh) tetap kelihatan.
+                    .windowInsetsPadding(WindowInsets.safeDrawing),
+            ) {
                 Row(
                     Modifier
                         .fillMaxWidth()
-                        .padding(horizontal = 16.dp, vertical = 8.dp),
+                        .padding(start = 16.dp, end = 4.dp, top = 12.dp, bottom = 12.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
+                    Box(
+                        Modifier
+                            .size(40.dp)
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(MaterialTheme.colorScheme.primaryContainer),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Icon(
+                            mediaKindIcon(item),
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.onPrimaryContainer,
+                        )
+                    }
+                    Spacer(Modifier.width(12.dp))
                     Column(Modifier.weight(1f)) {
                         Text(
                             item.title,
@@ -983,13 +1018,12 @@ private fun MediaPreviewDialog(
                             style = MaterialTheme.typography.titleSmall,
                         )
                         Text(
-                            when (item.kind) {
-                                MediaKind.VIDEO -> "Video"
-                                MediaKind.STREAM -> if (item.url.contains(".mpd", true)) "Streaming (DASH)" else "Streaming (HLS)"
-                                MediaKind.AUDIO -> "Audio"
-                                MediaKind.IMAGE -> "Gambar"
-                                MediaKind.BLOB -> "Stream (blob)"
+                            buildString {
+                                append(mediaKindLabel(item))
+                                item.size?.let { append(" • "); append(formatSize(it)) }
                             },
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
@@ -1006,6 +1040,7 @@ private fun MediaPreviewDialog(
                     contentAlignment = Alignment.Center,
                 ) {
                     val playable = item.kind == MediaKind.VIDEO || item.kind == MediaKind.STREAM ||
+                        item.kind == MediaKind.AUDIO ||
                         (item.kind == MediaKind.BLOB && previewUrl.startsWith("file://"))
                     when {
                         item.kind == MediaKind.IMAGE -> AsyncImage(
@@ -1015,28 +1050,68 @@ private fun MediaPreviewDialog(
                             modifier = Modifier.fillMaxSize(),
                         )
                         playable -> VideoPreview(previewUrl, item.pageUrl)
-                        else -> Text(
-                            "Preview cuma buat video dan gambar. Stream blob bisa langsung diunduh.",
-                            color = Color.White,
-                            modifier = Modifier.padding(24.dp),
-                        )
+                        else -> Column(
+                            Modifier.padding(24.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                        ) {
+                            Icon(
+                                Icons.Rounded.PlayArrow,
+                                contentDescription = null,
+                                tint = Color.White.copy(alpha = 0.4f),
+                                modifier = Modifier.size(48.dp),
+                            )
+                            Spacer(Modifier.height(12.dp))
+                            Text(
+                                "Preview cuma buat video dan gambar. Stream blob bisa langsung diunduh.",
+                                color = Color.White,
+                                style = MaterialTheme.typography.bodyMedium,
+                                textAlign = TextAlign.Center,
+                            )
+                        }
                     }
                 }
-                Button(
-                    onClick = { onDownload(item) },
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .navigationBarsPadding()
-                        .padding(16.dp),
-                    contentPadding = PaddingValues(vertical = 14.dp),
-                ) {
-                    Icon(
-                        Icons.Rounded.Download,
-                        contentDescription = null,
-                        modifier = Modifier.size(18.dp),
-                    )
-                    Spacer(Modifier.width(6.dp))
-                    Text("Unduh sekarang")
+                Surface(tonalElevation = 3.dp) {
+                    Column(
+                        Modifier
+                            .fillMaxWidth()
+                            .padding(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 20.dp),
+                    ) {
+                        val host = remember(item.url) {
+                            runCatching { Uri.parse(item.url).host }.getOrNull()
+                        }
+                        if (!host.isNullOrBlank()) {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Icon(
+                                    Icons.Rounded.Language,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(14.dp),
+                                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                                Spacer(Modifier.width(6.dp))
+                                Text(
+                                    host,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                            Spacer(Modifier.height(8.dp))
+                        }
+                        Button(
+                            onClick = { onDownload(item) },
+                            modifier = Modifier.fillMaxWidth(),
+                            contentPadding = PaddingValues(vertical = 14.dp),
+                        ) {
+                            Icon(
+                                Icons.Rounded.Download,
+                                contentDescription = null,
+                                modifier = Modifier.size(18.dp),
+                            )
+                            Spacer(Modifier.width(6.dp))
+                            Text("Unduh sekarang")
+                        }
+                    }
                 }
             }
         }
@@ -1055,7 +1130,9 @@ private fun openIncognito(context: Context, viewModel: BrowserViewModel) {
 @Composable
 private fun VideoPreview(url: String, referer: String) {
     val context = LocalContext.current
-    val exoPlayer = remember(url, referer) {
+    var error by remember(url) { mutableStateOf<String?>(null) }
+    var attempt by remember(url) { mutableStateOf(0) }
+    val exoPlayer = remember(url, referer, attempt) {
         // Samain header dengan jalur download: banyak host nolak tanpa Referer/UA.
         val httpFactory = DefaultHttpDataSource.Factory()
             .setUserAgent(DownloadRepository.USER_AGENT)
@@ -1080,15 +1157,63 @@ private fun VideoPreview(url: String, referer: String) {
             }
     }
     DisposableEffect(exoPlayer) {
-        onDispose { exoPlayer.release() }
-    }
-    AndroidView(
-        factory = { ctx ->
-            PlayerView(ctx).apply {
-                player = exoPlayer
-                useController = true
+        val listener = object : Player.Listener {
+            override fun onPlayerError(e: PlaybackException) {
+                error = e.errorCodeName
             }
-        },
-        modifier = Modifier.fillMaxSize(),
-    )
+        }
+        exoPlayer.addListener(listener)
+        onDispose {
+            exoPlayer.removeListener(listener)
+            exoPlayer.release()
+        }
+    }
+    Box(Modifier.fillMaxSize()) {
+        AndroidView(
+            factory = { ctx ->
+                PlayerView(ctx).apply {
+                    player = exoPlayer
+                    useController = true
+                    keepScreenOn = true
+                    setShowBuffering(PlayerView.SHOW_BUFFERING_WHEN_PLAYING)
+                    resizeMode = AspectRatioFrameLayout.RESIZE_MODE_FIT
+                    setControllerShowTimeoutMs(2500)
+                }
+            },
+            modifier = Modifier.fillMaxSize(),
+        )
+        error?.let { code ->
+            Column(
+                Modifier
+                    .fillMaxSize()
+                    .background(Color.Black.copy(alpha = 0.75f))
+                    .padding(24.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.Center,
+            ) {
+                Text(
+                    "Preview nggak bisa diputar",
+                    color = Color.White,
+                    style = MaterialTheme.typography.titleSmall,
+                )
+                Spacer(Modifier.height(6.dp))
+                Text(
+                    "Error: $code. Coba lagi, atau langsung unduh aja.",
+                    color = Color.White.copy(alpha = 0.7f),
+                    style = MaterialTheme.typography.bodySmall,
+                    textAlign = TextAlign.Center,
+                )
+                Spacer(Modifier.height(16.dp))
+                FilledTonalButton(onClick = { error = null; attempt++ }) {
+                    Icon(
+                        Icons.Rounded.Refresh,
+                        contentDescription = null,
+                        modifier = Modifier.size(18.dp),
+                    )
+                    Spacer(Modifier.width(6.dp))
+                    Text("Coba lagi")
+                }
+            }
+        }
+    }
 }

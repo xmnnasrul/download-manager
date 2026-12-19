@@ -13,14 +13,18 @@ Buka situs kayak browser biasa, dan kalau ada video yang nggak punya tombol down
 - **Tampilan**: mode terang, gelap, atau ikut sistem - bisa diganti kapan aja dari Setelan.
 - **Adblock**: filter EasyList + EasyPrivacy + ABPindo, update otomatis tiap 24 jam, whitelist per situs, element hiding. Semua matching jalan di Rust (`adblock-rust`).
 - **Sniffing media**: video langsung (mp4/webm), HLS (m3u8), DASH (mpd), gambar, audio, plus tangkapan `blob:`/MSE lewat hook JavaScript.
+- **Preview media**: video, audio, dan gambar bisa dilihat/diputar dulu sebelum diunduh - player-nya pakai header User-Agent/Referer yang sama dengan jalur unduhan, dan ada tombol unduh di layar preview.
 - **Extractor YouTube**: halaman watch YouTube diisi otomatis ke daftar media selama YouTube mengirim URL format langsung.
 - **Download manager**: antrean, pause/resume, retry otomatis dengan backoff, batas kecepatan,
-  background service + notifikasi dengan aksi jeda/lanjut semua, progres per segmen.
+  background service + notifikasi dengan aksi jeda/lanjut semua, progres per segmen,
+  plus deteksi unduhan duplikat - URL yang masih di antrean atau pernah diunduh dikonfirmasi dulu
+  sebelum diunduh ulang.
 - **HLS & DASH downloader**: segmen diunduh paralel (beberapa sekaligus) lalu disusun sesuai urutan,
   dengan resume. HLS dukung AES-128 (bukan DRM). DASH memilih video/audio terbaik lalu di-mux jadi
   MP4. Hasil HLS digabung jadi `.ts`/`.mp4`. Kualitas (resolusi) bisa dipilih sebelum unduh,
   dan audio bisa diunduh sendiri sebagai M4A.
-- **Simpan ke folder Download/Down** via MediaStore (Android 10+) atau path langsung (Android 9).
+- **Folder simpan fleksibel**: default ke `Download/Down` via MediaStore (Android 10+) atau path
+  langsung (Android 9); folder lain bisa dipilih dari Setelan lewat Storage Access Framework.
 
 ## Arsitektur
 
@@ -65,6 +69,17 @@ Build release:
 
 Kalau `keystore.properties` ada, release ditandatangani pakai release key;
 kalau tidak, jatuh ke debug key.
+
+CI di GitHub: setiap push ke `main` membangun debug APK (artifact di tab Actions),
+dan tag `v*` memicu workflow release yang membangun release APK lalu mengunggahnya
+ke halaman Releases (`.github/workflows/release.yml`).
+```bash
+git tag v0.1.2 && git push origin v0.1.2
+```
+
+Untuk signing di CI, isi secret repo `KEYSTORE_BASE64` (keystore di-encode base64),
+`KEYSTORE_PASSWORD`, `KEY_ALIAS`, dan `KEY_PASSWORD` di
+Settings > Secrets and variables > Actions.
 
 ## Batasan yang jujur
 

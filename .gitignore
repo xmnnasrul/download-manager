@@ -10,3 +10,4 @@ keystore/
 keystore.properties
 *.jks
 graphify-out/
+.kotlin/

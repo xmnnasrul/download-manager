@@ -11,6 +11,7 @@ import android.net.Uri
 import android.os.Build
 import android.os.Environment
 import android.os.SystemClock
+import android.provider.DocumentsContract
 import android.provider.MediaStore
 import com.down.app.core.RustCore
 import com.down.app.service.DownloadService
@@ -123,7 +124,7 @@ class DownloadRepository private constructor(private val context: Context) {
             if (saved != null) {
                 update(id) { it.copy(status = DownloadStatus.DONE, filePath = saved) }
             } else {
-                fail(id, "Gagal nyimpen file ke folder Download")
+                fail(id, saveErrorMessage())
             }
         }
         return id
@@ -459,7 +460,7 @@ class DownloadRepository private constructor(private val context: Context) {
         }
         val saved = publish(file, display, mimeFor(ext))
         if (saved == null) {
-            fail(id, "Gagal nyimpen ke folder Download")
+            fail(id, saveErrorMessage())
             return
         }
         File("${temp.path}.progress").delete()
@@ -473,9 +474,16 @@ class DownloadRepository private constructor(private val context: Context) {
                 speed = 0,
             )
         }
+        // Ingat URL-nya biar unduhan berikutnya bisa diwarnai kalau duplikat.
+        SettingsStore.get(context).markDownloaded(item.url, item.audioOnly)
     }
 
     private fun publish(temp: File, displayName: String, mime: String): String? {
+        // Folder pilihan user (SAF) menang; gagal = lapor, bukan diam-diam pindah folder.
+        val customFolder = SettingsStore.get(context).saveFolder.value
+        if (customFolder.isNotBlank()) {
+            return publishToTree(Uri.parse(customFolder), temp, displayName, mime)
+        }
         return try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 val values = ContentValues().apply {
@@ -508,6 +516,68 @@ class DownloadRepository private constructor(private val context: Context) {
         } catch (_: Throwable) {
             null
         }
+    }
+
+    /** Pesan gagal simpan yang ngarah ke penyebabnya, bukan pesan generik. */
+    private fun saveErrorMessage(): String =
+        if (SettingsStore.get(context).saveFolder.value.isNotBlank()) {
+            "Gagal nyimpen ke folder pilihan. Cek izin folder di Setelan > Folder simpan."
+        } else {
+            "Gagal nyimpen ke folder Download"
+        }
+
+    /** Tulis file ke folder pilihan user lewat SAF (tree URI). */
+    private fun publishToTree(
+        treeUri: Uri,
+        temp: File,
+        displayName: String,
+        mime: String,
+    ): String? {
+        val resolver = context.contentResolver
+        return try {
+            val parent = DocumentsContract.buildDocumentUriUsingTree(
+                treeUri,
+                DocumentsContract.getTreeDocumentId(treeUri),
+            )
+            val docUri = DocumentsContract.createDocument(resolver, parent, mime, displayName)
+                ?: return null
+            val copied = runCatching {
+                resolver.openOutputStream(docUri)?.use { out ->
+                    temp.inputStream().use { it.copyTo(out) }
+                } ?: error("Output stream kosong")
+            }.isSuccess
+            if (!copied) {
+                runCatching { DocumentsContract.deleteDocument(resolver, docUri) }
+                return null
+            }
+            temp.delete()
+            docUri.toString()
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    /**
+     * Alasan kalau URL ini duplikat (masih di antrean atau pernah diunduh),
+     * null kalau belum pernah. Dipakai UI buat konfirmasi sebelum enqueue.
+     */
+    fun duplicateReason(url: String, audioOnly: Boolean = false): String? {
+        val existing = _items.value.firstOrNull {
+            it.url == url && it.audioOnly == audioOnly && it.status != DownloadStatus.FAILED
+        }
+        if (existing != null) {
+            return when (existing.status) {
+                DownloadStatus.DONE -> "File ini sudah pernah diunduh."
+                DownloadStatus.RUNNING -> "File ini masih diunduh."
+                DownloadStatus.PAUSED -> "Unduhan file ini sedang dijeda."
+                DownloadStatus.QUEUED -> "File ini sudah ada di antrean."
+                DownloadStatus.FAILED -> null
+            }
+        }
+        if (SettingsStore.get(context).isDownloaded(url, audioOnly)) {
+            return "URL ini pernah diunduh sebelumnya."
+        }
+        return null
     }
 
     fun pause(id: Long) {
@@ -661,7 +731,7 @@ class DownloadRepository private constructor(private val context: Context) {
         private const val MAX_AUTO_RETRY = 2
         private const val DASH_PARALLEL = 4
         private val PERMANENT_ERRORS = listOf(
-            "DRM", "tidak valid", "Playlist kosong", "folder Download",
+            "DRM", "tidak valid", "Playlist kosong", "nyimpen",
             "Tidak ada track", "penuh",
         )
 

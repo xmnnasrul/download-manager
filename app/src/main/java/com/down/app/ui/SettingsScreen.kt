@@ -2,6 +2,7 @@ package com.down.app.ui
 
 import android.content.Context
 import android.content.Intent
+import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
@@ -30,6 +31,7 @@ import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.FileDownload
 import androidx.compose.material.icons.rounded.FileUpload
+import androidx.compose.material.icons.rounded.Folder
 import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.Language
 import androidx.compose.material.icons.rounded.LightMode
@@ -40,6 +42,7 @@ import androidx.compose.material.icons.rounded.Speed
 import androidx.compose.material.icons.rounded.Storage
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -49,6 +52,7 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -91,11 +95,19 @@ fun SettingsScreen() {
     val wifiOnly by store.wifiOnly.collectAsState()
     val themeMode by store.themeMode.collectAsState()
     val speedLimit by store.speedLimit.collectAsState()
+    val saveFolder by store.saveFolder.collectAsState()
+    val downloadedUrls by store.downloadedUrls.collectAsState()
 
     var newFilter by remember { mutableStateOf("") }
     var uaDraft by remember { mutableStateOf(store.userAgent) }
     var uaFeedback by remember { mutableStateOf<String?>(null) }
     var dataFeedback by remember { mutableStateOf<String?>(null) }
+    var pendingClear by remember { mutableStateOf<ClearTarget?>(null) }
+    val versionName = remember {
+        runCatching {
+            context.packageManager.getPackageInfo(context.packageName, 0).versionName
+        }.getOrNull().orEmpty()
+    }
     val dateFormat = remember { SimpleDateFormat("dd MMM yyyy HH:mm", Locale("id", "ID")) }
 
     val importBookmarksLauncher =
@@ -116,6 +128,18 @@ fun SettingsScreen() {
                 }.getOrNull().orEmpty()
                 store.importFilterUrls(text)
                 dataFeedback = "Filter list diimpor, jangan lupa update"
+            }
+        }
+    val folderLauncher =
+        rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
+            if (uri != null) {
+                runCatching {
+                    context.contentResolver.takePersistableUriPermission(
+                        uri,
+                        Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION,
+                    )
+                }
+                store.setSaveFolder(uri.toString())
             }
         }
 
@@ -230,6 +254,41 @@ fun SettingsScreen() {
                     )
                 }
             }
+
+            GroupLabel("Folder simpan")
+            SupportingText(
+                if (saveFolder.isBlank()) {
+                    "Default: Download/Down. File unduhan yang selesai disimpan ke sini."
+                } else {
+                    "File unduhan disimpan ke: ${folderLabel(saveFolder)}"
+                },
+            )
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                OutlinedButton(onClick = { folderLauncher.launch(null) }) {
+                    Icon(Icons.Rounded.Folder, contentDescription = null, Modifier.size(16.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text(if (saveFolder.isBlank()) "Pilih folder" else "Ganti folder")
+                }
+                if (saveFolder.isNotBlank()) {
+                    OutlinedButton(
+                        onClick = {
+                            runCatching {
+                                context.contentResolver.releasePersistableUriPermission(
+                                    Uri.parse(saveFolder),
+                                    Intent.FLAG_GRANT_READ_URI_PERMISSION or
+                                        Intent.FLAG_GRANT_WRITE_URI_PERMISSION,
+                                )
+                            }
+                            store.setSaveFolder(null)
+                        },
+                    ) {
+                        Text("Pakai default")
+                    }
+                }
+            }
         }
 
         SettingsCard("Adblock", Icons.Rounded.Shield) {
@@ -294,7 +353,7 @@ fun SettingsScreen() {
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 OutlinedButton(
-                    onClick = { store.clearHistory() },
+                    onClick = { pendingClear = ClearTarget.History },
                     enabled = history.isNotEmpty(),
                     colors = ButtonDefaults.outlinedButtonColors(
                         contentColor = MaterialTheme.colorScheme.error,
@@ -305,7 +364,7 @@ fun SettingsScreen() {
                     Text("Riwayat (${history.size})")
                 }
                 OutlinedButton(
-                    onClick = { store.clearBookmarks() },
+                    onClick = { pendingClear = ClearTarget.Bookmarks },
                     enabled = bookmarks.isNotEmpty(),
                     colors = ButtonDefaults.outlinedButtonColors(
                         contentColor = MaterialTheme.colorScheme.error,
@@ -315,7 +374,22 @@ fun SettingsScreen() {
                     Spacer(Modifier.width(6.dp))
                     Text("Bookmark (${bookmarks.size})")
                 }
+                OutlinedButton(
+                    onClick = { pendingClear = ClearTarget.DownloadedUrls },
+                    enabled = downloadedUrls.isNotEmpty(),
+                    colors = ButtonDefaults.outlinedButtonColors(
+                        contentColor = MaterialTheme.colorScheme.error,
+                    ),
+                ) {
+                    Icon(Icons.Rounded.Delete, contentDescription = null, Modifier.size(16.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text("URL terunduh (${downloadedUrls.size})")
+                }
             }
+            SupportingText(
+                "URL terunduh dipakai buat ngingetin kalau media yang sama mau diunduh dobel. " +
+                    "Hapus kalau URL lama nggak perlu dianggap duplikat lagi.",
+            )
 
             GroupLabel("Impor / ekspor")
             FlowRow(
@@ -356,7 +430,10 @@ fun SettingsScreen() {
         }
 
         SettingsCard("Tentang", Icons.Rounded.Info) {
-            Text("Down 0.1.0", style = MaterialTheme.typography.titleSmall)
+            Text(
+                "Down ${versionName.ifBlank { "0.1.0" }}",
+                style = MaterialTheme.typography.titleSmall,
+            )
             SupportingText(
                 "Browser + download manager buat Android. Mesin unduhan, adblock, dan HLS ditulis di Rust; tampilannya Kotlin + Jetpack Compose.",
             )
@@ -370,7 +447,60 @@ fun SettingsScreen() {
 
         Spacer(Modifier.height(4.dp))
     }
+
+    pendingClear?.let { target ->
+        val message = when (target) {
+            ClearTarget.History -> "Semua riwayat browsing bakal dihapus."
+            ClearTarget.Bookmarks ->
+                "${bookmarks.size} bookmark bakal hilang. Ekspor dulu kalau masih butuh."
+            ClearTarget.DownloadedUrls ->
+                "URL yang diingat buat deteksi duplikat dikosongkan. Unduhan lama tetap ada."
+        }
+        AlertDialog(
+            onDismissRequest = { pendingClear = null },
+            title = {
+                Text(
+                    when (target) {
+                        ClearTarget.History -> "Hapus semua riwayat?"
+                        ClearTarget.Bookmarks -> "Hapus semua bookmark?"
+                        ClearTarget.DownloadedUrls -> "Hapus URL terunduh?"
+                    },
+                )
+            },
+            text = { Text(message) },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        when (target) {
+                            ClearTarget.History -> store.clearHistory()
+                            ClearTarget.Bookmarks -> store.clearBookmarks()
+                            ClearTarget.DownloadedUrls -> store.clearDownloadedUrls()
+                        }
+                        pendingClear = null
+                    },
+                    colors = ButtonDefaults.textButtonColors(
+                        contentColor = MaterialTheme.colorScheme.error,
+                    ),
+                ) {
+                    Text("Hapus")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingClear = null }) { Text("Batal") }
+            },
+        )
+    }
 }
+
+/** Aksi hapus di kartu Data yang butuh konfirmasi. */
+private enum class ClearTarget { History, Bookmarks, DownloadedUrls }
+
+/** Nama folder yang enak dibaca dari tree URI SAF, mis. "Download/Down". */
+private fun folderLabel(treeUri: String): String = runCatching {
+    val decoded = Uri.decode(treeUri)
+    val docId = decoded.substringAfter("/tree/").substringBefore('#')
+    docId.substringAfter(':').ifBlank { docId }
+}.getOrDefault(treeUri)
 
 @Composable
 private fun SettingsCard(

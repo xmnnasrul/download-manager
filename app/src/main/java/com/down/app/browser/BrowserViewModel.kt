@@ -79,6 +79,7 @@ data class BrowserUi(
     val findVisible: Boolean = false,
     val findResult: String = "",
     val qualityPrompt: QualityPrompt? = null,
+    val duplicatePrompt: DuplicatePrompt? = null,
     val longPress: LongPressInfo? = null,
 )
 
@@ -91,6 +92,13 @@ data class QualityOption(
 )
 
 data class QualityPrompt(val item: MediaItem, val options: List<QualityOption>)
+
+/** Konfirmasi sebelum mengunduh ulang URL yang sudah ada / pernah diunduh. */
+data class DuplicatePrompt(
+    val item: MediaItem,
+    val dashVideoIndex: Int?,
+    val reason: String,
+)
 
 data class LongPressInfo(
     val url: String,
@@ -426,6 +434,27 @@ class BrowserViewModel(app: Application) : AndroidViewModel(app) {
 
     // ---------- Media ----------
 
+    /** Unduh banyak media sekaligus; yang duplikat dilewati biar nggak prompt satu-satu. */
+    fun downloadAll(items: List<MediaItem>) {
+        var skipped = 0
+        items.forEach { item ->
+            if (!item.isBlob && repository.duplicateReason(item.url, item.audioOnly) != null) {
+                skipped++
+            } else {
+                downloadMedia(item)
+            }
+        }
+        if (skipped > 0) {
+            main.post {
+                Toast.makeText(
+                    context,
+                    "$skipped media dilewati karena sudah ada",
+                    Toast.LENGTH_SHORT,
+                ).show()
+            }
+        }
+    }
+
     fun downloadMedia(item: MediaItem) {
         if (item.isBlob) {
             val captures = blobKeys(item.url).mapNotNull { blobs[it] }
@@ -464,7 +493,28 @@ class BrowserViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     private fun enqueue(item: MediaItem, dashVideoIndex: Int? = null) {
-        if (isolatedIncognito) handOffUrl(item) else repository.enqueue(item, dashVideoIndex)
+        if (isolatedIncognito) {
+            handOffUrl(item)
+            return
+        }
+        val reason = repository.duplicateReason(item.url, item.audioOnly)
+        if (reason != null) {
+            _ui.value = _ui.value.copy(duplicatePrompt = DuplicatePrompt(item, dashVideoIndex, reason))
+            return
+        }
+        repository.enqueue(item, dashVideoIndex)
+    }
+
+    fun dismissDuplicate() {
+        _ui.value = _ui.value.copy(duplicatePrompt = null)
+    }
+
+    /** User tetap mau unduh walau URL-nya sudah pernah ada. */
+    fun confirmDuplicate() {
+        val prompt = _ui.value.duplicatePrompt ?: return
+        _ui.value = _ui.value.copy(duplicatePrompt = null)
+        repository.enqueue(prompt.item, prompt.dashVideoIndex)
+        main.post { Toast.makeText(context, "Masuk antrean unduhan", Toast.LENGTH_SHORT).show() }
     }
 
     fun dismissQuality() {
@@ -495,7 +545,7 @@ class BrowserViewModel(app: Application) : AndroidViewModel(app) {
             return
         }
         val audioItem = item.copy(audioOnly = true, title = "${item.title} (audio)")
-        if (isolatedIncognito) handOffUrl(audioItem) else repository.enqueue(audioItem)
+        enqueue(audioItem)
     }
 
     /** Daftar varian HLS atau representasi video DASH untuk manifest ini. */
@@ -1000,6 +1050,7 @@ class BrowserViewModel(app: Application) : AndroidViewModel(app) {
             findVisible = current.findVisible,
             findResult = current.findResult,
             qualityPrompt = current.qualityPrompt,
+            duplicatePrompt = current.duplicatePrompt,
             longPress = current.longPress,
         )
     }

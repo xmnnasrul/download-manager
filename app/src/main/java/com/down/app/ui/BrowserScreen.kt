@@ -66,6 +66,7 @@ import androidx.compose.material.icons.rounded.VisibilityOff
 import androidx.compose.material3.Badge
 import androidx.compose.material3.BadgedBox
 import androidx.compose.material3.Button
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -533,7 +534,7 @@ fun BrowserScreen(viewModel: BrowserViewModel) {
                 showMedia = false
             },
             onDownloadAll = { list ->
-                list.forEach { viewModel.downloadMedia(it) }
+                viewModel.downloadAll(list)
                 showMedia = false
             },
             onPreview = { item ->
@@ -602,6 +603,52 @@ fun BrowserScreen(viewModel: BrowserViewModel) {
                 }
             }
         }
+    }
+
+    ui.duplicatePrompt?.let { prompt ->
+        val host = remember(prompt.item.url) {
+            runCatching { Uri.parse(prompt.item.url).host }.getOrNull()
+        }
+        AlertDialog(
+            onDismissRequest = { viewModel.dismissDuplicate() },
+            icon = { Icon(Icons.Rounded.Download, contentDescription = null) },
+            title = { Text("Media ini sudah ada") },
+            text = {
+                Column {
+                    Text(
+                        prompt.item.title,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                        style = MaterialTheme.typography.bodyMedium,
+                    )
+                    if (!host.isNullOrBlank()) {
+                        Text(
+                            host,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    Spacer(Modifier.height(8.dp))
+                    Text(
+                        "${prompt.reason} Tetap unduh lagi?",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { viewModel.confirmDuplicate() }) {
+                    Text("Tetap unduh")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { viewModel.dismissDuplicate() }) {
+                    Text("Batal")
+                }
+            },
+        )
     }
 
     ui.longPress?.let { info ->

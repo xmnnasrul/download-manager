@@ -6,6 +6,7 @@ import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Box
@@ -95,6 +96,9 @@ enum class Screen { Browser, Downloads, Settings }
 fun DownRoot(initialUrl: String? = null) {
     val browserViewModel: BrowserViewModel = viewModel()
     var screen by remember { mutableStateOf(Screen.Browser) }
+
+    // Back di tab lain balik ke browser dulu, bukan langsung keluar app.
+    BackHandler(enabled = screen != Screen.Browser) { screen = Screen.Browser }
 
     LaunchedEffect(initialUrl) {
         if (!initialUrl.isNullOrBlank()) {

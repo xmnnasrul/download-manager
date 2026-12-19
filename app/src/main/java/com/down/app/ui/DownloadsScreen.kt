@@ -35,8 +35,10 @@ import androidx.compose.material.icons.rounded.MusicNote
 import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.FilledTonalIconButton
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -45,6 +47,7 @@ import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -72,12 +75,11 @@ fun DownloadsScreen() {
     val repository = remember { DownloadRepository.get(context) }
     val items by repository.items.collectAsState()
     val active = items.count {
-        it.status == DownloadStatus.RUNNING || it.status == DownloadStatus.QUEUED ||
-            it.status == DownloadStatus.PAUSED
+        it.status == DownloadStatus.RUNNING || it.status == DownloadStatus.QUEUED
     }
-    val finished = items.count {
-        it.status == DownloadStatus.DONE || it.status == DownloadStatus.FAILED
-    }
+    val paused = items.count { it.status == DownloadStatus.PAUSED }
+    val done = items.count { it.status == DownloadStatus.DONE }
+    val failed = items.count { it.status == DownloadStatus.FAILED }
     val running = items.filter { it.status == DownloadStatus.RUNNING }
     val totalSpeed = running.sumOf { it.speed }
     val anyRunningOrQueued = items.any {
@@ -97,7 +99,12 @@ fun DownloadsScreen() {
                 if (items.isNotEmpty()) {
                     Row {
                         Text(
-                            "$active aktif • $finished beres",
+                            buildString {
+                                append("$active aktif")
+                                if (paused > 0) append(" • $paused dijeda")
+                                append(" • $done selesai")
+                                if (failed > 0) append(" • $failed gagal")
+                            },
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             maxLines = 1,
@@ -123,7 +130,7 @@ fun DownloadsScreen() {
                     Icon(Icons.Rounded.PlayArrow, contentDescription = "Lanjutkan semua")
                 }
             }
-            if (finished > 0) {
+            if (done + failed > 0) {
                 IconButton(onClick = { repository.clearFinished() }) {
                     Icon(Icons.Rounded.DeleteSweep, contentDescription = "Bersihkan yang selesai")
                 }
@@ -183,6 +190,7 @@ private fun EmptyDownloads() {
 @Composable
 private fun DownloadRow(item: DownloadItem, repository: DownloadRepository) {
     var expanded by remember(item.id) { mutableStateOf(false) }
+    var confirmDelete by remember(item.id) { mutableStateOf(false) }
     val isActive = item.status == DownloadStatus.RUNNING ||
         item.status == DownloadStatus.PAUSED ||
         item.status == DownloadStatus.QUEUED
@@ -232,7 +240,7 @@ private fun DownloadRow(item: DownloadItem, repository: DownloadRepository) {
                     Spacer(Modifier.height(3.dp))
                     StatusPill(item)
                 }
-                DownloadActions(item, repository)
+                DownloadActions(item, repository, onDelete = { confirmDelete = true })
             }
 
             if (isActive) {
@@ -319,10 +327,48 @@ private fun DownloadRow(item: DownloadItem, repository: DownloadRepository) {
             }
         }
     }
+
+    if (confirmDelete) {
+        AlertDialog(
+            onDismissRequest = { confirmDelete = false },
+            title = { Text("Hapus unduhan?") },
+            text = {
+                Text(
+                    when (item.status) {
+                        DownloadStatus.RUNNING, DownloadStatus.QUEUED, DownloadStatus.PAUSED ->
+                            "Unduhan dibatalkan dan dihapus dari daftar."
+                        DownloadStatus.DONE ->
+                            "Dihapus dari daftar. File yang sudah tersimpan tetap ada di folder simpan."
+                        DownloadStatus.FAILED -> "Entri yang gagal ini dihapus dari daftar."
+                    },
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        confirmDelete = false
+                        repository.remove(item.id)
+                    },
+                    colors = ButtonDefaults.textButtonColors(
+                        contentColor = MaterialTheme.colorScheme.error,
+                    ),
+                ) {
+                    Text("Hapus")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmDelete = false }) { Text("Batal") }
+            },
+        )
+    }
 }
 
 @Composable
-private fun DownloadActions(item: DownloadItem, repository: DownloadRepository) {
+private fun DownloadActions(
+    item: DownloadItem,
+    repository: DownloadRepository,
+    onDelete: () -> Unit,
+) {
     val context = LocalContext.current
     when (item.status) {
         DownloadStatus.QUEUED, DownloadStatus.RUNNING -> FilledTonalIconButton(
@@ -346,7 +392,7 @@ private fun DownloadActions(item: DownloadItem, repository: DownloadRepository) 
             Icon(Icons.AutoMirrored.Rounded.OpenInNew, contentDescription = "Buka")
         }
     }
-    IconButton(onClick = { repository.remove(item.id) }) {
+    IconButton(onClick = onDelete) {
         Icon(Icons.Rounded.Delete, contentDescription = "Hapus")
     }
 }

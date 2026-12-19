@@ -52,6 +52,13 @@ class SettingsStore private constructor(context: Context) {
     private val _speedLimit = MutableStateFlow(prefs.getLong(KEY_SPEED_LIMIT, 0L))
     val speedLimit: StateFlow<Long> = _speedLimit.asStateFlow()
 
+    private val _saveFolder = MutableStateFlow(prefs.getString(KEY_SAVE_FOLDER, "") ?: "")
+    val saveFolder: StateFlow<String> = _saveFolder.asStateFlow()
+
+    private val downloadedLock = Any()
+    private val _downloadedUrls = MutableStateFlow(readDownloadedUrls())
+    val downloadedUrls: StateFlow<List<String>> = _downloadedUrls.asStateFlow()
+
     var userAgent: String
         get() = prefs.getString(KEY_USER_AGENT, "") ?: ""
         set(value) {
@@ -179,6 +186,40 @@ class SettingsStore private constructor(context: Context) {
         _speedLimit.value = bytesPerSec
     }
 
+    /** Folder simpan pilihan user (tree URI SAF). Kosong = pakai Download/Down. */
+    fun setSaveFolder(uri: String?) {
+        val value = uri.orEmpty()
+        prefs.edit().putString(KEY_SAVE_FOLDER, value).apply()
+        _saveFolder.value = value
+    }
+
+    /**
+     * Ingatan URL yang pernah diunduh buat deteksi duplikat.
+     * Dibatasi [MAX_REMEMBERED_DOWNLOADS] biar prefs nggak membengkak.
+     */
+    fun markDownloaded(url: String, audioOnly: Boolean = false) {
+        if (!url.startsWith("http")) return
+        val key = if (audioOnly) "audio:$url" else url
+        synchronized(downloadedLock) {
+            val next = (listOf(key) + _downloadedUrls.value.filterNot { it == key })
+                .take(MAX_REMEMBERED_DOWNLOADS)
+            prefs.edit().putString(KEY_DOWNLOADED_URLS, next.joinToString("\n")).apply()
+            _downloadedUrls.value = next
+        }
+    }
+
+    fun isDownloaded(url: String, audioOnly: Boolean = false): Boolean {
+        val key = if (audioOnly) "audio:$url" else url
+        return _downloadedUrls.value.contains(key)
+    }
+
+    fun clearDownloadedUrls() {
+        synchronized(downloadedLock) {
+            prefs.edit().remove(KEY_DOWNLOADED_URLS).apply()
+            _downloadedUrls.value = emptyList()
+        }
+    }
+
     /** Simpan tab yang kebuka biar bisa dipulihkan setelah app ditutup. */
     fun saveTabs(urls: List<String>, activeIndex: Int) {
         prefs.edit()
@@ -232,6 +273,8 @@ class SettingsStore private constructor(context: Context) {
 
     private fun readList(key: String): List<String> =
         prefs.getString(key, null)?.split('\n')?.filter { it.isNotBlank() } ?: emptyList()
+
+    private fun readDownloadedUrls(): List<String> = readList(KEY_DOWNLOADED_URLS)
 
     private fun readHistory(): List<HistoryEntry> {
         val raw = prefs.getString(KEY_HISTORY, null) ?: return emptyList()
@@ -290,7 +333,11 @@ class SettingsStore private constructor(context: Context) {
         private const val KEY_THEME_MODE = "theme_mode"
         private const val KEY_DESKTOP_HOSTS = "desktop_hosts"
         private const val KEY_SPEED_LIMIT = "speed_limit"
+        private const val KEY_SAVE_FOLDER = "save_folder"
+        private const val KEY_DOWNLOADED_URLS = "downloaded_urls"
         private const val KEY_SAVED_TABS = "saved_tabs"
+
+        private const val MAX_REMEMBERED_DOWNLOADS = 500
 
         @Volatile
         private var instance: SettingsStore? = null

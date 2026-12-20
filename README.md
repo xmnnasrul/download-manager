@@ -9,6 +9,7 @@ Buka situs kayak browser biasa, dan kalau ada video yang nggak punya tombol down
 - **Browser**: banyak tab, tab incognito, riwayat, bookmark, tab dipulihkan setelah app ditutup,
   cari di halaman, mode desktop per situs, long-press link buat buka tab baru / unduh / salin,
   link yang membuka jendela baru otomatis jadi tab baru, dan unduh langsung dari clipboard.
+  Tombol back sekali = back biasa, dua kali cepat = keluar app (dengan toast konfirmasi).
 - **Incognito terisolasi**: tab incognito jalan di proses terpisah dengan direktori data WebView sendiri - cookie, cache, dan storage-nya terpisah dari sesi normal, dan dibersihkan saat ditutup.
 - **Tampilan**: mode terang, gelap, atau ikut sistem - bisa diganti kapan aja dari Setelan,
   dan konten web di WebView ikut tema app (`prefers-color-scheme` + algorithmic darkening).
@@ -24,6 +25,8 @@ Buka situs kayak browser biasa, dan kalau ada video yang nggak punya tombol down
   plus deteksi unduhan duplikat - URL yang masih di antrean atau pernah diunduh dikonfirmasi dulu
   sebelum diunduh ulang. Tap item yang sudah selesai langsung membuka/memutar file (video, audio,
   gambar), dan stream `blob:` yang belum selesai direkam otomatis diantrekan sampai rekamannya lengkap.
+  Ada notice singkat saat media masuk antrean. Antrean disimpan ke disk dan dipulihkan saat app
+  dibuka lagi - unduhan tetap jalan di background lewat foreground service walau app ditutup.
 - **HLS & DASH downloader**: segmen diunduh paralel (beberapa sekaligus) lalu disusun sesuai urutan,
   dengan resume. HLS dukung AES-128 (bukan DRM). DASH memilih video/audio terbaik lalu di-mux jadi
   MP4. Hasil HLS digabung jadi `.ts`/`.mp4`. Kualitas (resolusi) bisa dipilih sebelum unduh,
@@ -79,7 +82,7 @@ CI di GitHub: setiap push ke `main` membangun debug APK (artifact di tab Actions
 dan tag `v*` memicu workflow release yang membangun release APK lalu mengunggahnya
 ke halaman Releases (`.github/workflows/release.yml`).
 ```bash
-git tag v0.2.0 && git push origin v0.2.0
+git tag v0.2.1 && git push origin v0.2.1
 ```
 
 Untuk signing di CI, isi secret repo `KEYSTORE_BASE64` (keystore di-encode base64),

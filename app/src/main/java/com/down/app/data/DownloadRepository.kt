@@ -29,12 +29,15 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import androidx.core.content.ContextCompat
+import org.json.JSONArray
+import org.json.JSONObject
 import java.io.File
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicLong
@@ -71,6 +74,91 @@ class DownloadRepository private constructor(private val context: Context) {
                     }
                 },
             )
+        }
+        restoreState()
+        // Simpan antrean (debounce) supaya entri dan progres tetap ada setelah app ditutup.
+        scope.launch {
+            _items.collectLatest { list ->
+                delay(400)
+                saveState(list)
+            }
+        }
+    }
+
+    private fun stateFile(): File = File(context.filesDir, "downloads/state.json")
+
+    private fun restoreState() {
+        val text = runCatching { stateFile().readText() }.getOrNull() ?: return
+        val restored = runCatching {
+            val arr = JSONArray(text)
+            (0 until arr.length()).mapNotNull { index ->
+                val o = arr.optJSONObject(index) ?: return@mapNotNull null
+                DownloadItem(
+                    id = o.optLong("id"),
+                    url = o.optString("url"),
+                    pageUrl = o.optString("pageUrl"),
+                    title = o.optString("title"),
+                    kind = runCatching { MediaKind.valueOf(o.optString("kind")) }
+                        .getOrDefault(MediaKind.VIDEO),
+                    status = runCatching { DownloadStatus.valueOf(o.optString("status")) }
+                        .getOrDefault(DownloadStatus.FAILED),
+                    progress = o.optLong("progress"),
+                    total = o.optLong("total", -1),
+                    segmentsDone = o.optLong("segmentsDone"),
+                    segmentsTotal = o.optLong("segmentsTotal"),
+                    filePath = if (o.isNull("filePath")) null else o.optString("filePath"),
+                    error = if (o.isNull("error")) null else o.optString("error"),
+                    isHls = o.optBoolean("isHls"),
+                    isDash = o.optBoolean("isDash"),
+                    waitingForWifi = o.optBoolean("waitingForWifi"),
+                    dashVideoIndex = if (o.isNull("dashVideoIndex")) null else o.optInt("dashVideoIndex"),
+                    audioOnly = o.optBoolean("audioOnly"),
+                )
+            }
+        }.getOrDefault(emptyList())
+        if (restored.isEmpty()) return
+        // Yang tadi sedang jalan dianggap antre lagi; file .part dipakai buat resume.
+        val resumed = restored.map {
+            if (it.status == DownloadStatus.RUNNING) it.copy(status = DownloadStatus.QUEUED) else it
+        }
+        _items.value = resumed
+        val pending = resumed.filter { it.status == DownloadStatus.QUEUED }
+        if (pending.isNotEmpty()) {
+            ensureService()
+            pending.forEach { item ->
+                jobs[item.id] = scope.launch { process(item.id) }
+            }
+        }
+    }
+
+    private fun saveState(list: List<DownloadItem>) {
+        runCatching {
+            val arr = JSONArray()
+            list.forEach { item ->
+                arr.put(
+                    JSONObject().apply {
+                        put("id", item.id)
+                        put("url", item.url)
+                        put("pageUrl", item.pageUrl)
+                        put("title", item.title)
+                        put("kind", item.kind.name)
+                        put("status", item.status.name)
+                        put("progress", item.progress)
+                        put("total", item.total)
+                        put("segmentsDone", item.segmentsDone)
+                        put("segmentsTotal", item.segmentsTotal)
+                        put("filePath", item.filePath)
+                        put("error", item.error)
+                        put("isHls", item.isHls)
+                        put("isDash", item.isDash)
+                        put("waitingForWifi", item.waitingForWifi)
+                        put("dashVideoIndex", item.dashVideoIndex)
+                        put("audioOnly", item.audioOnly)
+                    },
+                )
+            }
+            stateFile().parentFile?.mkdirs()
+            stateFile().writeText(arr.toString())
         }
     }
 

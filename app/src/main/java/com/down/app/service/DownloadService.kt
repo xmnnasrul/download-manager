@@ -63,7 +63,7 @@ class DownloadService : Service() {
             ACTION_PAUSE_ALL -> DownloadRepository.get(this).pauseAll()
             ACTION_RESUME_ALL -> DownloadRepository.get(this).resumeAll()
         }
-        return START_NOT_STICKY
+        return START_STICKY
     }
 
     override fun onCreate() {

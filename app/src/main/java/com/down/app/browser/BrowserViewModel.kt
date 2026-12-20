@@ -461,10 +461,11 @@ class BrowserViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    fun downloadMedia(item: MediaItem) {
+    /** @return true kalau media benar-benar masuk antrean (bukan cuma buka prompt duplikat). */
+    fun downloadMedia(item: MediaItem): Boolean {
         if (item.isBlob) {
             val captures = blobKeys(item.url).mapNotNull { blobs[it] }
-            if (captures.isEmpty()) return
+            if (captures.isEmpty()) return false
             if (!isBlobDone(item.url)) {
                 pendingBlobDownloads.add(item.url)
                 main.post {
@@ -474,10 +475,10 @@ class BrowserViewModel(app: Application) : AndroidViewModel(app) {
                         Toast.LENGTH_SHORT,
                     ).show()
                 }
-                return
+                return true
             }
             saveBlob(item, captures)
-            return
+            return true
         }
         // HLS/DASH: tawarkan kualitas dulu kalau manifestnya punya beberapa varian.
         if (item.kind == MediaKind.STREAM && !isolatedIncognito &&
@@ -493,22 +494,23 @@ class BrowserViewModel(app: Application) : AndroidViewModel(app) {
                     }
                 }
             }
-            return
+            return true
         }
-        enqueue(item)
+        return enqueue(item)
     }
 
-    private fun enqueue(item: MediaItem, dashVideoIndex: Int? = null) {
+    private fun enqueue(item: MediaItem, dashVideoIndex: Int? = null): Boolean {
         if (isolatedIncognito) {
             handOffUrl(item)
-            return
+            return true
         }
         val reason = repository.duplicateReason(item.url, item.audioOnly)
         if (reason != null) {
             _ui.value = _ui.value.copy(duplicatePrompt = DuplicatePrompt(item, dashVideoIndex, reason))
-            return
+            return false
         }
         repository.enqueue(item, dashVideoIndex)
+        return true
     }
 
     fun dismissDuplicate() {
@@ -727,12 +729,27 @@ class BrowserViewModel(app: Application) : AndroidViewModel(app) {
                 // Popup tanpa gesture (iklan) tetap ditolak.
                 if (isDialog || !isUserGesture) return false
                 val owner = tabs.values.firstOrNull { it.webView === view }
-                val tabId = newTab(incognito = owner?.incognito == true, url = "about:blank")
-                val newView = tabs[tabId]?.webView ?: return false
+                val tab = Tab(nextTabId++, isolatedIncognito || owner?.incognito == true)
+                tabs[tab.id] = tab
+                tab.url = "about:blank"
+                val newView = createWebView(tab)
+                tab.webView = newView
                 val transport = resultMsg.obj as? WebView.WebViewTransport ?: return false
                 transport.webView = newView
                 resultMsg.sendToTarget()
+                // Jangan ganti tab aktif di tengah callback WebView: melepas WebView
+                // lama saat callback masih jalan bisa bikin prosesnya crash.
+                main.post {
+                    selectTab(tab.id)
+                    persistTabs()
+                    publish()
+                }
                 return true
+            }
+
+            override fun onCloseWindow(window: WebView) {
+                val tab = tabs.values.firstOrNull { it.webView === window } ?: return
+                main.post { closeTab(tab.id) }
             }
 
             override fun onProgressChanged(view: WebView, newProgress: Int) {

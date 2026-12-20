@@ -5,6 +5,7 @@ import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
+import android.os.SystemClock
 import android.view.ViewGroup
 import android.graphics.Bitmap
 import android.media.MediaMetadataRetriever
@@ -19,6 +20,8 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleIn
 import androidx.compose.animation.scaleOut
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -52,6 +55,7 @@ import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.ContentPaste
@@ -118,6 +122,8 @@ import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
@@ -132,6 +138,7 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import kotlin.math.roundToInt
 import androidx.media3.common.MediaItem as Media3Item
@@ -171,6 +178,18 @@ fun BrowserScreen(viewModel: BrowserViewModel) {
     var fabSize by remember { mutableStateOf(IntSize.Zero) }
     var contentSize by remember { mutableStateOf(IntSize.Zero) }
     val fabMargin = with(LocalDensity.current) { 16.dp.toPx() }
+    // Notice singkat setelah media masuk antrean unduhan.
+    var downloadNotice by remember { mutableStateOf<String?>(null) }
+    var noticeSeq by remember { mutableStateOf(0) }
+    val notifyDownload: (String) -> Unit = { title ->
+        downloadNotice = title.ifBlank { "media" }
+        noticeSeq++
+    }
+    LaunchedEffect(noticeSeq) {
+        if (downloadNotice == null) return@LaunchedEffect
+        delay(1800)
+        downloadNotice = null
+    }
     var addressFocused by remember { mutableStateOf(false) }
     var findQuery by remember { mutableStateOf("") }
     val focusManager = LocalFocusManager.current
@@ -181,7 +200,21 @@ fun BrowserScreen(viewModel: BrowserViewModel) {
 
     LaunchedEffect(ui.activeUrl, ui.activeTabId) { urlField = TextFieldValue(ui.activeUrl) }
 
-    BackHandler(enabled = ui.canGoBack) { viewModel.goBack() }
+    // Back sekali: navigasi biasa. Back dua kali cepat: keluar aplikasi.
+    var lastBackPress by remember { mutableStateOf(0L) }
+    BackHandler {
+        if (ui.canGoBack) {
+            viewModel.goBack()
+            return@BackHandler
+        }
+        val now = SystemClock.uptimeMillis()
+        if (now - lastBackPress < 2000L) {
+            (context as? android.app.Activity)?.finish()
+        } else {
+            lastBackPress = now
+            Toast.makeText(context, "Tekan sekali lagi untuk keluar", Toast.LENGTH_SHORT).show()
+        }
+    }
 
     Column(Modifier.fillMaxSize()) {
         Row(
@@ -452,6 +485,12 @@ fun BrowserScreen(viewModel: BrowserViewModel) {
                     modifier = Modifier.onSizeChanged { fabSize = it },
                 )
             }
+            DownloadNotice(
+                notice = downloadNotice,
+                modifier = Modifier
+                    .align(Alignment.BottomStart)
+                    .padding(start = 16.dp, end = 96.dp, bottom = 20.dp),
+            )
         }
     }
 
@@ -572,16 +611,19 @@ fun BrowserScreen(viewModel: BrowserViewModel) {
             onFilter = { mediaFilter = it },
             previewSource = viewModel::previewSource,
             onDownload = { item ->
-                viewModel.downloadMedia(item)
+                val queued = viewModel.downloadMedia(item)
                 showMedia = false
+                if (queued) notifyDownload(item.title)
             },
             onDownloadAudio = { item ->
                 viewModel.downloadAudioOnly(item)
                 showMedia = false
+                notifyDownload("${item.title} (audio)")
             },
             onDownloadAll = { list ->
                 viewModel.downloadAll(list)
                 showMedia = false
+                if (list.isNotEmpty()) notifyDownload("${list.size} media")
             },
             onPreview = { item ->
                 showMedia = false
@@ -597,8 +639,9 @@ fun BrowserScreen(viewModel: BrowserViewModel) {
             previewUrl = viewModel.previewSource(item),
             onDismiss = { previewItem = null },
             onDownload = {
-                viewModel.downloadMedia(it)
+                val queued = viewModel.downloadMedia(it)
                 previewItem = null
+                if (queued) notifyDownload(it.title)
             },
         )
     }
@@ -767,6 +810,49 @@ private fun MediaFab(count: Int, onClick: () -> Unit, modifier: Modifier = Modif
     }
 }
 
+@Composable
+private fun DownloadNotice(notice: String?, modifier: Modifier = Modifier) {
+    AnimatedVisibility(
+        visible = notice != null,
+        enter = fadeIn() + slideInVertically { it / 2 },
+        exit = fadeOut() + slideOutVertically { it / 2 },
+        modifier = modifier,
+    ) {
+        Surface(
+            shape = MaterialTheme.shapes.medium,
+            color = MaterialTheme.colorScheme.inverseSurface,
+            tonalElevation = 6.dp,
+        ) {
+            Row(
+                Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Icon(
+                    Icons.Rounded.Check,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.inverseOnSurface,
+                    modifier = Modifier.size(18.dp),
+                )
+                Spacer(Modifier.width(8.dp))
+                Column {
+                    Text(
+                        "Masuk antrean unduhan",
+                        style = MaterialTheme.typography.labelLarge,
+                        color = MaterialTheme.colorScheme.inverseOnSurface,
+                    )
+                    Text(
+                        notice.orEmpty(),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.inverseOnSurface.copy(alpha = 0.7f),
+                    )
+                }
+            }
+        }
+    }
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun MediaSheet(
@@ -913,6 +999,7 @@ private fun MediaRow(
     onDownloadAudio: (MediaItem) -> Unit,
     onPreview: (MediaItem) -> Unit,
 ) {
+    val haptics = LocalHapticFeedback.current
     Row(
         Modifier
             .fillMaxWidth()
@@ -980,7 +1067,10 @@ private fun MediaRow(
                 Icon(Icons.Rounded.MusicNote, contentDescription = "Unduh audio aja")
             }
         }
-        FilledTonalIconButton(onClick = { onDownload(item) }) {
+        FilledTonalIconButton(onClick = {
+            haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+            onDownload(item)
+        }) {
             Icon(Icons.Rounded.Download, contentDescription = "Unduh")
         }
     }

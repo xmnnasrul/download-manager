@@ -8,17 +8,22 @@ Buka situs kayak browser biasa, dan kalau ada video yang nggak punya tombol down
 
 - **Browser**: banyak tab, tab incognito, riwayat, bookmark, tab dipulihkan setelah app ditutup,
   cari di halaman, mode desktop per situs, long-press link buat buka tab baru / unduh / salin,
-  dan unduh langsung dari clipboard.
+  link yang membuka jendela baru otomatis jadi tab baru, dan unduh langsung dari clipboard.
 - **Incognito terisolasi**: tab incognito jalan di proses terpisah dengan direktori data WebView sendiri - cookie, cache, dan storage-nya terpisah dari sesi normal, dan dibersihkan saat ditutup.
-- **Tampilan**: mode terang, gelap, atau ikut sistem - bisa diganti kapan aja dari Setelan.
-- **Adblock**: filter EasyList + EasyPrivacy + ABPindo, update otomatis tiap 24 jam, whitelist per situs, element hiding. Semua matching jalan di Rust (`adblock-rust`).
-- **Sniffing media**: video langsung (mp4/webm), HLS (m3u8), DASH (mpd), gambar, audio, plus tangkapan `blob:`/MSE lewat hook JavaScript.
-- **Preview media**: video, audio, dan gambar bisa dilihat/diputar dulu sebelum diunduh - player-nya pakai header User-Agent/Referer yang sama dengan jalur unduhan, dan ada tombol unduh di layar preview.
+- **Tampilan**: mode terang, gelap, atau ikut sistem - bisa diganti kapan aja dari Setelan,
+  dan konten web di WebView ikut tema app (`prefers-color-scheme` + algorithmic darkening).
+- **Adblock**: filter EasyList + EasyPrivacy + ABPindo + uBlock Origin filters/badware, update
+  otomatis tiap 24 jam, whitelist per situs, element hiding dinamis (ikut perubahan DOM), tipe
+  resource dibaca dari `Sec-Fetch-Dest` biar aturan `$script`/`$xhr`/`$image` kena, dan popup
+  tanpa interaksi user diblokir. Semua matching jalan di Rust (`adblock-rust`).
+- **Sniffing media**: video langsung (mp4/webm), HLS (m3u8), DASH (mpd), gambar, audio, plus tangkapan `blob:`/MSE lewat hook JavaScript. Daftar media punya thumbnail kecil (frame video/gambar), filter "sudah diputar" yang aktif default, dan tombol media bisa digeser bebas.
+- **Preview media**: video, audio, dan gambar bisa dilihat/diputar dulu sebelum diunduh - player-nya pakai User-Agent, Referer, dan cookie sesi WebView yang sama dengan halaman, dan tombol unduh ada di atas player biar nggak kepotong navigation bar.
 - **Extractor YouTube**: halaman watch YouTube diisi otomatis ke daftar media selama YouTube mengirim URL format langsung.
 - **Download manager**: antrean, pause/resume, retry otomatis dengan backoff, batas kecepatan,
   background service + notifikasi dengan aksi jeda/lanjut semua, progres per segmen,
   plus deteksi unduhan duplikat - URL yang masih di antrean atau pernah diunduh dikonfirmasi dulu
-  sebelum diunduh ulang.
+  sebelum diunduh ulang. Tap item yang sudah selesai langsung membuka/memutar file (video, audio,
+  gambar), dan stream `blob:` yang belum selesai direkam otomatis diantrekan sampai rekamannya lengkap.
 - **HLS & DASH downloader**: segmen diunduh paralel (beberapa sekaligus) lalu disusun sesuai urutan,
   dengan resume. HLS dukung AES-128 (bukan DRM). DASH memilih video/audio terbaik lalu di-mux jadi
   MP4. Hasil HLS digabung jadi `.ts`/`.mp4`. Kualitas (resolusi) bisa dipilih sebelum unduh,
@@ -74,7 +79,7 @@ CI di GitHub: setiap push ke `main` membangun debug APK (artifact di tab Actions
 dan tag `v*` memicu workflow release yang membangun release APK lalu mengunggahnya
 ke halaman Releases (`.github/workflows/release.yml`).
 ```bash
-git tag v0.1.2 && git push origin v0.1.2
+git tag v0.2.0 && git push origin v0.2.0
 ```
 
 Untuk signing di CI, isi secret repo `KEYSTORE_BASE64` (keystore di-encode base64),

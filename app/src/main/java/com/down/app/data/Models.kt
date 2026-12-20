@@ -13,6 +13,8 @@ data class MediaItem(
     val capturedAt: Long = 0L,
     /** Ambil track audio-nya saja, simpan sebagai M4A. */
     val audioOnly: Boolean = false,
+    /** Terdeteksi dari elemen video/audio yang benar-benar diputar di halaman. */
+    val played: Boolean = false,
 )
 
 enum class DownloadStatus { QUEUED, RUNNING, PAUSED, DONE, FAILED }

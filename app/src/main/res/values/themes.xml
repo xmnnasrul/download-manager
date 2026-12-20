@@ -7,4 +7,13 @@
         <item name="android:windowLightStatusBar">true</item>
         <item name="android:windowLightNavigationBar">true</item>
     </style>
+
+    <!-- Cuma atribut isLightTheme: ditempel runtime ke theme Activity supaya
+         prefers-color-scheme di WebView ikut tema app (terang/gelap). -->
+    <style name="WebLight" parent="">
+        <item name="android:isLightTheme">true</item>
+    </style>
+    <style name="WebDark" parent="">
+        <item name="android:isLightTheme">false</item>
+    </style>
 </resources>

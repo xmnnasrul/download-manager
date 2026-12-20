@@ -3,6 +3,7 @@ package com.down.app
 import android.Manifest
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.content.res.Configuration
 import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
@@ -41,6 +42,7 @@ import com.down.app.ui.DownTheme
 import com.down.app.ui.SettingsScreen
 import com.down.app.ui.SystemBars
 import com.down.app.ui.ThemeMode
+import com.down.app.ui.applyWebContentTheme
 import com.down.app.ui.resolveDark
 
 class MainActivity : ComponentActivity() {
@@ -54,14 +56,27 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         requestNeededPermissions()
         pendingUrl = intent?.dataString
+        // Pasang isLightTheme sebelum WebView pertama dibuat, biar konten web
+        // langsung ikut tema yang dipilih (bukan tema sistem).
+        val initialMode = ThemeMode.fromId(SettingsStore.get(this).themeMode.value)
+        applyWebContentTheme(
+            when (initialMode) {
+                ThemeMode.Dark -> true
+                ThemeMode.Light -> false
+                ThemeMode.System ->
+                    (resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) ==
+                        Configuration.UI_MODE_NIGHT_YES
+            },
+        )
         setContent {
             val store = remember { SettingsStore.get(this) }
             val themeMode by store.themeMode.collectAsState()
             val mode = ThemeMode.fromId(themeMode)
             val dark = mode.resolveDark()
             SystemBars(dark)
+            LaunchedEffect(dark) { applyWebContentTheme(dark) }
             DownTheme(themeMode = mode) {
-                DownRoot(pendingUrl)
+                DownRoot(pendingUrl, themeMode)
             }
         }
     }
@@ -93,9 +108,18 @@ class MainActivity : ComponentActivity() {
 enum class Screen { Browser, Downloads, Settings }
 
 @Composable
-fun DownRoot(initialUrl: String? = null) {
+fun DownRoot(initialUrl: String? = null, themeMode: String = "system") {
     val browserViewModel: BrowserViewModel = viewModel()
     var screen by remember { mutableStateOf(Screen.Browser) }
+    var lastTheme by remember { mutableStateOf(themeMode) }
+
+    // Ganti tema saat app jalan: WebView perlu dimuat ulang supaya skema warnanya ikut.
+    LaunchedEffect(themeMode) {
+        if (themeMode != lastTheme) {
+            lastTheme = themeMode
+            browserViewModel.refreshTheme()
+        }
+    }
 
     // Back di tab lain balik ke browser dulu, bukan langsung keluar app.
     BackHandler(enabled = screen != Screen.Browser) { screen = Screen.Browser }

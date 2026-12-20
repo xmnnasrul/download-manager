@@ -1,6 +1,7 @@
 package com.down.app
 
 import android.os.Bundle
+import android.content.res.Configuration
 import android.view.WindowManager
 import android.webkit.WebView
 import androidx.activity.ComponentActivity
@@ -21,6 +22,7 @@ import com.down.app.ui.BrowserScreen
 import com.down.app.ui.DownTheme
 import com.down.app.ui.SystemBars
 import com.down.app.ui.ThemeMode
+import com.down.app.ui.applyWebContentTheme
 import com.down.app.ui.resolveDark
 
 /**
@@ -45,12 +47,23 @@ class IncognitoActivity : ComponentActivity() {
                 suffixSet = true
             }
         }
+        val initialMode = ThemeMode.fromId(SettingsStore.get(this).themeMode.value)
+        applyWebContentTheme(
+            when (initialMode) {
+                ThemeMode.Dark -> true
+                ThemeMode.Light -> false
+                ThemeMode.System ->
+                    (resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) ==
+                        Configuration.UI_MODE_NIGHT_YES
+            },
+        )
         setContent {
             val store = remember { SettingsStore.get(this) }
             val themeMode by store.themeMode.collectAsState()
             val mode = ThemeMode.fromId(themeMode)
             val dark = mode.resolveDark()
             SystemBars(dark)
+            LaunchedEffect(dark) { applyWebContentTheme(dark) }
             DownTheme(themeMode = mode) {
                 val vm: BrowserViewModel = viewModel()
                 browserViewModel = vm

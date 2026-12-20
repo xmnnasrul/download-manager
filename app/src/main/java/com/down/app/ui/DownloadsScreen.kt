@@ -3,6 +3,7 @@ package com.down.app.ui
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
+import android.widget.Toast
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.foundation.background
@@ -200,9 +201,13 @@ private fun DownloadRow(item: DownloadItem, repository: DownloadRepository) {
         else -> 0f
     }.coerceIn(0f, 1f)
     val animatedFraction by animateFloatAsState(fraction, label = "progress-unduhan")
+    val context = LocalContext.current
+    val canOpen = item.status == DownloadStatus.DONE && item.filePath != null
 
     Card(
-        onClick = { expanded = !expanded },
+        onClick = {
+            if (canOpen) openDownload(context, item) else expanded = !expanded
+        },
         modifier = Modifier.fillMaxWidth(),
         shape = MaterialTheme.shapes.large,
         colors = CardDefaults.cardColors(
@@ -301,12 +306,14 @@ private fun DownloadRow(item: DownloadItem, repository: DownloadRepository) {
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
-                Icon(
-                    if (expanded) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
-                    contentDescription = null,
-                    modifier = Modifier.size(18.dp),
-                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
+                IconButton(onClick = { expanded = !expanded }) {
+                    Icon(
+                        if (expanded) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
+                        contentDescription = if (expanded) "Tutup detail" else "Detail",
+                        modifier = Modifier.size(18.dp),
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
             }
 
             AnimatedVisibility(expanded) {
@@ -512,28 +519,51 @@ private fun formatDuration(seconds: Long): String = when {
 }
 
 private fun openDownload(context: Context, item: DownloadItem) {
-    val path = item.filePath ?: return
+    val path = item.filePath
+    if (path == null) {
+        Toast.makeText(context, "File belum tersedia", Toast.LENGTH_SHORT).show()
+        return
+    }
     val uri: Uri = if (path.startsWith("content://")) {
         Uri.parse(path)
     } else {
+        val file = File(path)
+        if (!file.exists()) {
+            Toast.makeText(context, "File nggak ditemukan", Toast.LENGTH_SHORT).show()
+            return
+        }
         runCatching {
-            FileProvider.getUriForFile(context, "${context.packageName}.files", File(path))
-        }.getOrNull() ?: return
+            FileProvider.getUriForFile(context, "${context.packageName}.files", file)
+        }.getOrElse {
+            Toast.makeText(context, "File nggak bisa dibuka", Toast.LENGTH_SHORT).show()
+            return
+        }
     }
-    val mime = when (path.substringAfterLast('.', "").lowercase()) {
-        "mp4" -> "video/mp4"
+    val ext = path.substringAfterLast('.', "").lowercase()
+    val mime = when (ext) {
+        "mp4", "m4v" -> "video/mp4"
         "ts" -> "video/mp2t"
         "webm" -> "video/webm"
+        "mkv" -> "video/x-matroska"
+        "mov" -> "video/quicktime"
         "m4a" -> "audio/mp4"
         "mp3" -> "audio/mpeg"
+        "aac" -> "audio/aac"
+        "ogg" -> "audio/ogg"
         "jpg", "jpeg" -> "image/jpeg"
         "png" -> "image/png"
         "gif" -> "image/gif"
         "webp" -> "image/webp"
-        else -> "*/*"
+        else -> when (item.kind) {
+            MediaKind.IMAGE -> "image/*"
+            MediaKind.AUDIO -> "audio/*"
+            else -> "video/*"
+        }
     }
     val intent = Intent(Intent.ACTION_VIEW)
         .setDataAndType(uri, mime)
         .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-    runCatching { context.startActivity(intent) }
+    runCatching { context.startActivity(intent) }.onFailure {
+        Toast.makeText(context, "Nggak ada aplikasi buat buka file ini", Toast.LENGTH_SHORT).show()
+    }
 }

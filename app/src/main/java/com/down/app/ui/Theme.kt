@@ -1,5 +1,7 @@
 package com.down.app.ui
 
+import android.app.Activity
+import android.os.Build
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.MaterialTheme
@@ -13,6 +15,7 @@ import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.down.app.R
 
 /** Pilihan tampilan: ikut sistem, selalu terang, atau selalu gelap. */
 enum class ThemeMode {
@@ -125,6 +128,16 @@ fun ThemeMode.resolveDark(): Boolean = when (this) {
     ThemeMode.System -> isSystemInDarkTheme()
     ThemeMode.Light -> false
     ThemeMode.Dark -> true
+}
+
+/**
+ * WebView memilih light/dark dari atribut theme `android:isLightTheme`, bukan dari
+ * warna Compose. Tempel style kecil ini ke theme Activity supaya konten web ikut
+ * tema app - termasuk prefers-color-scheme dan algorithmic darkening.
+ */
+fun Activity.applyWebContentTheme(dark: Boolean) {
+    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return
+    theme.applyStyle(if (dark) R.style.WebDark else R.style.WebLight, true)
 }
 
 @Composable

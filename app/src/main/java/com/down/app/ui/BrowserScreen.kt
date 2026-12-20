@@ -6,6 +6,10 @@ import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.view.ViewGroup
+import android.graphics.Bitmap
+import android.media.MediaMetadataRetriever
+import android.util.LruCache
+import android.webkit.CookieManager
 import android.webkit.WebView
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
@@ -16,8 +20,10 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleIn
 import androidx.compose.animation.scaleOut
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -30,6 +36,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
@@ -92,17 +99,24 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.font.FontWeight
@@ -111,10 +125,15 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import kotlin.math.roundToInt
 import androidx.media3.common.MediaItem as Media3Item
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
@@ -146,6 +165,12 @@ fun BrowserScreen(viewModel: BrowserViewModel) {
     var showBookmarks by remember { mutableStateOf(false) }
     var mediaFilter by remember { mutableStateOf<MediaKind?>(null) }
     var previewItem by remember { mutableStateOf<MediaItem?>(null) }
+    // Posisi tombol media bisa digeser bebas; disimpan supaya tetap saat rotasi.
+    var fabX by rememberSaveable { mutableStateOf(0f) }
+    var fabY by rememberSaveable { mutableStateOf(0f) }
+    var fabSize by remember { mutableStateOf(IntSize.Zero) }
+    var contentSize by remember { mutableStateOf(IntSize.Zero) }
+    val fabMargin = with(LocalDensity.current) { 16.dp.toPx() }
     var addressFocused by remember { mutableStateOf(false) }
     var findQuery by remember { mutableStateOf("") }
     val focusManager = LocalFocusManager.current
@@ -384,7 +409,12 @@ fun BrowserScreen(viewModel: BrowserViewModel) {
             }
         }
 
-        Box(Modifier.weight(1f).fillMaxWidth()) {
+        Box(
+            Modifier
+                .weight(1f)
+                .fillMaxWidth()
+                .onSizeChanged { contentSize = it },
+        ) {
             if (ui.activeTabId != 0L) {
                 key(ui.activeTabId) {
                     AndroidView(
@@ -397,14 +427,29 @@ fun BrowserScreen(viewModel: BrowserViewModel) {
                     )
                 }
             }
+            fun clampX(value: Float): Float =
+                value.coerceIn(-(contentSize.width - fabSize.width - fabMargin).coerceAtLeast(0f), 0f)
+
+            fun clampY(value: Float): Float =
+                value.coerceIn(-(contentSize.height - fabSize.height - fabMargin).coerceAtLeast(0f), 0f)
+
             Box(
                 Modifier
                     .align(Alignment.BottomEnd)
-                    .padding(16.dp),
+                    .padding(16.dp)
+                    .offset { IntOffset(clampX(fabX).roundToInt(), clampY(fabY).roundToInt()) }
+                    .pointerInput(contentSize, fabSize) {
+                        detectDragGestures { change, dragAmount ->
+                            change.consume()
+                            fabX = clampX(fabX + dragAmount.x)
+                            fabY = clampY(fabY + dragAmount.y)
+                        }
+                    },
             ) {
                 MediaFab(
                     count = ui.media.size,
                     onClick = { showMedia = true },
+                    modifier = Modifier.onSizeChanged { fabSize = it },
                 )
             }
         }
@@ -525,6 +570,7 @@ fun BrowserScreen(viewModel: BrowserViewModel) {
             media = ui.media,
             filter = mediaFilter,
             onFilter = { mediaFilter = it },
+            previewSource = viewModel::previewSource,
             onDownload = { item ->
                 viewModel.downloadMedia(item)
                 showMedia = false
@@ -704,9 +750,10 @@ fun BrowserScreen(viewModel: BrowserViewModel) {
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun MediaFab(count: Int, onClick: () -> Unit) {
+private fun MediaFab(count: Int, onClick: () -> Unit, modifier: Modifier = Modifier) {
     AnimatedVisibility(
         visible = count > 0,
+        modifier = modifier,
         enter = fadeIn() + scaleIn(initialScale = 0.85f),
         exit = fadeOut() + scaleOut(targetScale = 0.85f),
     ) {
@@ -726,12 +773,14 @@ private fun MediaSheet(
     media: List<MediaItem>,
     filter: MediaKind?,
     onFilter: (MediaKind?) -> Unit,
+    previewSource: (MediaItem) -> String,
     onDownload: (MediaItem) -> Unit,
     onDownloadAudio: (MediaItem) -> Unit,
     onDownloadAll: (List<MediaItem>) -> Unit,
     onPreview: (MediaItem) -> Unit,
     onDismiss: () -> Unit,
 ) {
+    val thumbCache = remember { LruCache<String, Bitmap>(60) }
     ModalBottomSheet(onDismissRequest = onDismiss) {
         Column(
             Modifier
@@ -739,7 +788,9 @@ private fun MediaSheet(
                 .padding(horizontal = 16.dp)
                 .padding(bottom = 24.dp),
         ) {
-            val filtered = if (filter == null) media else media.filter { it.kind == filter }
+            var onlyPlayed by remember { mutableStateOf(true) }
+            val filtered = (if (filter == null) media else media.filter { it.kind == filter })
+                .filter { !onlyPlayed || it.played || it.isBlob }
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Column(Modifier.weight(1f)) {
                     Text(
@@ -747,7 +798,7 @@ private fun MediaSheet(
                         style = MaterialTheme.typography.titleMedium,
                     )
                     Text(
-                        "${media.size} ketemu • ketuk buat preview",
+                        "${filtered.size} siap dipilih • ${media.size} ketemu • ketuk buat preview",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
@@ -767,6 +818,7 @@ private fun MediaSheet(
                 Modifier.horizontalScroll(rememberScrollState()),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
+                FilterChip(selected = onlyPlayed, onClick = { onlyPlayed = !onlyPlayed }, label = { Text("Sudah diputar") })
                 FilterChip(selected = filter == null, onClick = { onFilter(null) }, label = { Text("Semua") })
                 val options = listOf(
                     MediaKind.VIDEO to "Video",
@@ -796,7 +848,7 @@ private fun MediaSheet(
                     verticalArrangement = Arrangement.spacedBy(4.dp),
                 ) {
                     items(filtered, key = { it.url }) { item ->
-                        MediaRow(item, onDownload, onDownloadAudio, onPreview)
+                        MediaRow(item, thumbCache, previewSource, onDownload, onDownloadAudio, onPreview)
                     }
                 }
             }
@@ -805,8 +857,58 @@ private fun MediaSheet(
 }
 
 @Composable
+private fun MediaThumbnail(
+    item: MediaItem,
+    previewSource: String,
+    cache: LruCache<String, Bitmap>,
+) {
+    val bitmap by produceState<Bitmap?>(initialValue = cache.get(item.url), item.url, previewSource) {
+        if (value == null) {
+            value = withContext(Dispatchers.IO) {
+                runCatching {
+                    val headers = HashMap<String, String>()
+                    headers["User-Agent"] = DownloadRepository.USER_AGENT
+                    CookieManager.getInstance().getCookie(item.url)?.let { headers["Cookie"] = it }
+                    if (item.pageUrl.startsWith("http")) headers["Referer"] = item.pageUrl
+                    val retriever = MediaMetadataRetriever()
+                    try {
+                        when {
+                            previewSource.startsWith("file://") ->
+                                retriever.setDataSource(previewSource.removePrefix("file://"))
+                            previewSource.startsWith("http") ->
+                                retriever.setDataSource(previewSource, headers)
+                            else -> return@runCatching null
+                        }
+                        retriever.getFrameAtTime(0)
+                    } finally {
+                        runCatching { retriever.release() }
+                    }
+                }.getOrNull()?.also { cache.put(item.url, it) }
+            }
+        }
+    }
+    val frame = bitmap
+    if (frame != null) {
+        Image(
+            bitmap = frame.asImageBitmap(),
+            contentDescription = null,
+            contentScale = ContentScale.Crop,
+            modifier = Modifier.fillMaxSize(),
+        )
+    } else {
+        Icon(
+            if (item.kind == MediaKind.AUDIO) Icons.Rounded.MusicNote else Icons.Rounded.PlayArrow,
+            contentDescription = null,
+            tint = MaterialTheme.colorScheme.onPrimaryContainer,
+        )
+    }
+}
+
+@Composable
 private fun MediaRow(
     item: MediaItem,
+    thumbCache: LruCache<String, Bitmap>,
+    previewSource: (MediaItem) -> String,
     onDownload: (MediaItem) -> Unit,
     onDownloadAudio: (MediaItem) -> Unit,
     onPreview: (MediaItem) -> Unit,
@@ -821,7 +923,7 @@ private fun MediaRow(
     ) {
         Box(
             Modifier
-                .size(44.dp)
+                .size(56.dp)
                 .clip(RoundedCornerShape(12.dp))
                 .background(MaterialTheme.colorScheme.primaryContainer),
             contentAlignment = Alignment.Center,
@@ -834,11 +936,18 @@ private fun MediaRow(
                     modifier = Modifier.fillMaxSize(),
                 )
             } else {
+                MediaThumbnail(item, previewSource(item), thumbCache)
                 Icon(
                     if (item.kind == MediaKind.AUDIO) Icons.Rounded.MusicNote
                     else Icons.Rounded.PlayArrow,
                     contentDescription = null,
-                    tint = MaterialTheme.colorScheme.onPrimaryContainer,
+                    tint = Color.White,
+                    modifier = Modifier
+                        .align(Alignment.BottomEnd)
+                        .padding(2.dp)
+                        .size(18.dp)
+                        .background(Color.Black.copy(alpha = 0.55f), CircleShape)
+                        .padding(2.dp),
                 )
             }
         }
@@ -851,11 +960,15 @@ private fun MediaRow(
                 style = MaterialTheme.typography.bodyMedium,
             )
             val label = mediaKindLabel(item)
+            val host = remember(item.url) { runCatching { Uri.parse(item.url).host }.getOrNull() }
             Text(
                 buildString {
                     append(label)
+                    if (!host.isNullOrBlank()) { append(" • "); append(host) }
                     item.size?.let { append(" • "); append(formatSize(it)) }
                 },
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
@@ -1079,49 +1192,12 @@ private fun MediaPreviewDialog(
                         Icon(Icons.Rounded.Close, contentDescription = "Tutup")
                     }
                 }
-                Box(
-                    Modifier
-                        .weight(1f)
-                        .fillMaxWidth()
-                        .background(Color.Black),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    val playable = item.kind == MediaKind.VIDEO || item.kind == MediaKind.STREAM ||
-                        item.kind == MediaKind.AUDIO ||
-                        (item.kind == MediaKind.BLOB && previewUrl.startsWith("file://"))
-                    when {
-                        item.kind == MediaKind.IMAGE -> AsyncImage(
-                            model = item.url,
-                            contentDescription = item.title,
-                            contentScale = ContentScale.Fit,
-                            modifier = Modifier.fillMaxSize(),
-                        )
-                        playable -> VideoPreview(previewUrl, item.pageUrl)
-                        else -> Column(
-                            Modifier.padding(24.dp),
-                            horizontalAlignment = Alignment.CenterHorizontally,
-                        ) {
-                            Icon(
-                                Icons.Rounded.PlayArrow,
-                                contentDescription = null,
-                                tint = Color.White.copy(alpha = 0.4f),
-                                modifier = Modifier.size(48.dp),
-                            )
-                            Spacer(Modifier.height(12.dp))
-                            Text(
-                                "Preview cuma buat video dan gambar. Stream blob bisa langsung diunduh.",
-                                color = Color.White,
-                                style = MaterialTheme.typography.bodyMedium,
-                                textAlign = TextAlign.Center,
-                            )
-                        }
-                    }
-                }
+                // Aksi unduh ditaruh di atas player supaya nggak kepotong navigation bar.
                 Surface(tonalElevation = 3.dp) {
                     Column(
                         Modifier
                             .fillMaxWidth()
-                            .padding(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 20.dp),
+                            .padding(start = 16.dp, end = 16.dp, top = 0.dp, bottom = 12.dp),
                     ) {
                         val host = remember(item.url) {
                             runCatching { Uri.parse(item.url).host }.getOrNull()
@@ -1160,6 +1236,48 @@ private fun MediaPreviewDialog(
                         }
                     }
                 }
+                Box(
+                    Modifier
+                        .weight(1f)
+                        .fillMaxWidth()
+                        .background(Color.Black),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    val playable = item.kind == MediaKind.VIDEO || item.kind == MediaKind.STREAM ||
+                        item.kind == MediaKind.AUDIO ||
+                        (item.kind == MediaKind.BLOB && previewUrl.startsWith("file://"))
+                    when {
+                        item.kind == MediaKind.IMAGE -> AsyncImage(
+                            model = item.url,
+                            contentDescription = item.title,
+                            contentScale = ContentScale.Fit,
+                            modifier = Modifier.fillMaxSize(),
+                        )
+                        playable -> VideoPreview(previewUrl, item.pageUrl)
+                        else -> Column(
+                            Modifier.padding(24.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                        ) {
+                            Icon(
+                                Icons.Rounded.PlayArrow,
+                                contentDescription = null,
+                                tint = Color.White.copy(alpha = 0.4f),
+                                modifier = Modifier.size(48.dp),
+                            )
+                            Spacer(Modifier.height(12.dp))
+                            Text(
+                                if (item.isBlob) {
+                                    "Stream masih direkam. Tunggu sampai selesai, lalu preview atau unduh."
+                                } else {
+                                    "Preview cuma buat video dan gambar. Stream blob bisa langsung diunduh."
+                                },
+                                color = Color.White,
+                                style = MaterialTheme.typography.bodyMedium,
+                                textAlign = TextAlign.Center,
+                            )
+                        }
+                    }
+                }
             }
         }
     }
@@ -1181,13 +1299,19 @@ private fun VideoPreview(url: String, referer: String) {
     var attempt by remember(url) { mutableStateOf(0) }
     val exoPlayer = remember(url, referer, attempt) {
         // Samain header dengan jalur download: banyak host nolak tanpa Referer/UA.
+        // Cookie sesi WebView juga ikut, karena host sering mengikat URL media ke sesi halaman.
+        val cookie = CookieManager.getInstance().getCookie(url)
         val httpFactory = DefaultHttpDataSource.Factory()
             .setUserAgent(DownloadRepository.USER_AGENT)
             .setDefaultRequestProperties(
                 buildMap {
                     if (referer.startsWith("http")) put("Referer", referer)
+                    if (!cookie.isNullOrBlank()) put("Cookie", cookie)
                 },
             )
+            .setAllowCrossProtocolRedirects(true)
+            .setConnectTimeoutMs(15_000)
+            .setReadTimeoutMs(15_000)
         ExoPlayer.Builder(context)
             .setMediaSourceFactory(DefaultMediaSourceFactory(httpFactory))
             .build().apply {
@@ -1245,7 +1369,7 @@ private fun VideoPreview(url: String, referer: String) {
                 )
                 Spacer(Modifier.height(6.dp))
                 Text(
-                    "Error: $code. Coba lagi, atau langsung unduh aja.",
+                    "Error: $code. Media bisa jadi butuh sesi halaman atau cuma potongan stream. Coba lagi, atau langsung unduh aja.",
                     color = Color.White.copy(alpha = 0.7f),
                     style = MaterialTheme.typography.bodySmall,
                     textAlign = TextAlign.Center,

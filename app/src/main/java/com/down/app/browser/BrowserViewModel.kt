@@ -4,10 +4,12 @@ import android.annotation.SuppressLint
 import android.app.Application
 import android.content.Context
 import android.content.Intent
+import android.content.res.Configuration
 import android.graphics.Bitmap
 import android.net.Uri
 import android.os.Handler
 import android.os.Looper
+import android.os.Message
 import android.os.SystemClock
 import android.util.Base64
 import android.view.ViewGroup
@@ -24,6 +26,7 @@ import android.webkit.WebViewClient
 import android.webkit.WebViewDatabase
 import android.widget.Toast
 import androidx.lifecycle.AndroidViewModel
+import androidx.webkit.WebSettingsCompat
 import androidx.webkit.WebViewCompat
 import androidx.webkit.WebViewFeature
 import com.down.app.core.RustCore
@@ -33,6 +36,7 @@ import com.down.app.data.HlsVariants
 import com.down.app.data.MediaItem
 import com.down.app.data.MediaKind
 import com.down.app.data.Mp4Muxer
+import com.down.app.ui.ThemeMode
 import com.down.app.data.SettingsStore
 import com.down.app.data.YoutubeExtractor
 import com.down.app.data.parseDashManifest
@@ -150,6 +154,8 @@ class BrowserViewModel(app: Application) : AndroidViewModel(app) {
 
     private val blobs = ConcurrentHashMap<String, BlobCapture>()
     private val pendingBlobs = ConcurrentHashMap<String, String>()
+    /** URL blob yang minta diunduh tapi rekamannya belum selesai; diproses saat onBlobEnded. */
+    private val pendingBlobDownloads = java.util.Collections.synchronizedSet(mutableSetOf<String>())
     private val youtubeExtracted = ConcurrentHashMap<Long, String>()
 
     /** True kalau ViewModel ini jalan di proses incognito terpisah. */
@@ -459,18 +465,18 @@ class BrowserViewModel(app: Application) : AndroidViewModel(app) {
         if (item.isBlob) {
             val captures = blobKeys(item.url).mapNotNull { blobs[it] }
             if (captures.isEmpty()) return
-            blobExecutor.execute {
-                val file = muxBlobFile(captures) ?: return@execute
-                if (isolatedIncognito) {
-                    handOffLocalFile(file, item.title)
-                } else {
-                    repository.importLocalFile(
-                        file,
-                        "${item.title}_${System.currentTimeMillis()}",
-                        "video/mp4",
-                    )
+            if (!isBlobDone(item.url)) {
+                pendingBlobDownloads.add(item.url)
+                main.post {
+                    Toast.makeText(
+                        context,
+                        "Stream masih direkam, unduhan otomatis jalan saat selesai",
+                        Toast.LENGTH_SHORT,
+                    ).show()
                 }
+                return
             }
+            saveBlob(item, captures)
             return
         }
         // HLS/DASH: tawarkan kualitas dulu kalau manifestnya punya beberapa varian.
@@ -599,6 +605,7 @@ class BrowserViewModel(app: Application) : AndroidViewModel(app) {
         conn.readTimeout = 15_000
         conn.setRequestProperty("User-Agent", mobileUa())
         if (referer.isNotEmpty()) conn.setRequestProperty("Referer", referer)
+        CookieManager.getInstance().getCookie(url)?.let { conn.setRequestProperty("Cookie", it) }
         conn.inputStream.bufferedReader().use { it.readText() }
     }.getOrNull()
 
@@ -645,11 +652,12 @@ class BrowserViewModel(app: Application) : AndroidViewModel(app) {
             useWideViewPort = true
             loadWithOverviewMode = true
             javaScriptCanOpenWindowsAutomatically = true
-            setSupportMultipleWindows(false)
+            setSupportMultipleWindows(true)
             mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
             val customUserAgent = store.userAgent
             if (customUserAgent.isNotBlank()) userAgentString = customUserAgent
         }
+        applyWebTheme(webView)
         val initialHost = runCatching { Uri.parse(tab.url).host }.getOrNull()
         tab.desktopAppliedHost = initialHost
         if (initialHost != null && store.isDesktop(initialHost)) {
@@ -709,6 +717,24 @@ class BrowserViewModel(app: Application) : AndroidViewModel(app) {
         }
 
         webView.webChromeClient = object : WebChromeClient() {
+            override fun onCreateWindow(
+                view: WebView,
+                isDialog: Boolean,
+                isUserGesture: Boolean,
+                resultMsg: Message,
+            ): Boolean {
+                // Link target=_blank / window.open dari klik user jadi tab baru app.
+                // Popup tanpa gesture (iklan) tetap ditolak.
+                if (isDialog || !isUserGesture) return false
+                val owner = tabs.values.firstOrNull { it.webView === view }
+                val tabId = newTab(incognito = owner?.incognito == true, url = "about:blank")
+                val newView = tabs[tabId]?.webView ?: return false
+                val transport = resultMsg.obj as? WebView.WebViewTransport ?: return false
+                transport.webView = newView
+                resultMsg.sendToTarget()
+                return true
+            }
+
             override fun onProgressChanged(view: WebView, newProgress: Int) {
                 if (tab.id == activeId) {
                     _ui.value = _ui.value.copy(progress = newProgress, loading = newProgress < 100)
@@ -767,7 +793,7 @@ class BrowserViewModel(app: Application) : AndroidViewModel(app) {
         val pageUrl = tab.url
 
         if (store.adblockEnabled.value && !store.isWhitelisted(host)) {
-            val type = if (request.isForMainFrame) "document" else guessType(url)
+            val type = resourceType(request, url)
             val shouldBlock = try {
                 RustCore.nativeCheckAd(url, pageUrl, type)
             } catch (_: Throwable) {
@@ -835,6 +861,26 @@ class BrowserViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    /**
+     * Tipe resource yang sebenarnya untuk mesin adblock. WebView kasih hint lewat
+     * header Sec-Fetch-Dest; tanpa itu aturan ber-$script/$xhr/$image nggak pernah kena.
+     */
+    private fun resourceType(request: WebResourceRequest, url: String): String {
+        if (request.isForMainFrame) return "document"
+        val dest = request.requestHeaders["Sec-Fetch-Dest"]?.lowercase()
+        return when (dest) {
+            "script", "worker", "sharedworker", "serviceworker" -> "script"
+            "style" -> "stylesheet"
+            "image" -> "image"
+            "font" -> "font"
+            "audio", "video", "track" -> "media"
+            "iframe", "frame" -> "subdocument"
+            "empty" -> "xhr"
+            "document" -> "document"
+            else -> guessType(url)
+        }
+    }
+
     private fun guessType(url: String): String {
         val path = url.substringBefore('?').lowercase()
         return when {
@@ -849,8 +895,36 @@ class BrowserViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    /** Tema app (bisa dipaksa terang/gelap) dipakai juga oleh konten WebView. */
+    private fun isAppDark(): Boolean = when (ThemeMode.fromId(store.themeMode.value)) {
+        ThemeMode.Dark -> true
+        ThemeMode.Light -> false
+        ThemeMode.System ->
+            (context.resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) ==
+                Configuration.UI_MODE_NIGHT_YES
+    }
+
+    private fun applyWebTheme(webView: WebView) {
+        val dark = isAppDark()
+        webView.setBackgroundColor(if (dark) 0xFF0E0C15.toInt() else 0xFFFBF8FF.toInt())
+        if (WebViewFeature.isFeatureSupported(WebViewFeature.ALGORITHMIC_DARKENING)) {
+            // Isi halaman boleh digelapkan otomatis kalau situsnya nggak punya tema gelap sendiri.
+            WebSettingsCompat.setAlgorithmicDarkeningAllowed(webView.settings, true)
+        }
+    }
+
+    /** Dipanggil setelah user ganti tema: perbarui WebView aktif dan muat ulang halamannya. */
+    fun refreshTheme() {
+        main.post {
+            val view = tabs[activeId]?.webView ?: return@post
+            applyWebTheme(view)
+            if (view.url?.startsWith("http") == true) view.reload()
+        }
+    }
+
     private fun injectAfterLoad(tab: Tab, view: WebView, url: String) {
         if (!url.startsWith("http")) return
+        applyWebTheme(view)
         val css = try {
             RustCore.nativeCosmeticCss(url)
         } catch (_: Throwable) {
@@ -874,25 +948,39 @@ class BrowserViewModel(app: Application) : AndroidViewModel(app) {
 
     // ---------- JS bridge callbacks ----------
 
-    fun onJsMedia(tabId: Long, url: String, kind: String, pageUrl: String) {
+    fun onJsMedia(tabId: Long, url: String, kind: String, pageUrl: String, playing: Boolean = false) {
         val tab = tabs[tabId] ?: return
-        if (!url.startsWith("http") && !url.startsWith("blob")) return
+        // Blob dari MSE ditangani jalur capture (addBlobMedia) yang punya file hasil rekaman;
+        // menyimpan blob mentah di sini cuma bikin entry yang nggak bisa preview/unduh.
+        if (url.startsWith("blob:")) return
+        if (!url.startsWith("http")) return
         val mediaKind = when (kind) {
             "audio" -> MediaKind.AUDIO
             "image" -> MediaKind.IMAGE
             else -> MediaKind.VIDEO
         }
+        var changed = false
         synchronized(tab.media) {
-            if (tab.media.containsKey(url)) return
+            val existing = tab.media[url]
+            if (existing != null) {
+                // URL yang sama muncul lagi saat user menekan play: tandai sudah diputar.
+                if (playing && !existing.played) {
+                    tab.media[url] = existing.copy(played = true)
+                    changed = true
+                }
+                return@synchronized
+            }
             tab.media[url] = MediaItem(
                 url = url,
                 pageUrl = pageUrl,
                 kind = mediaKind,
                 title = fileNameFromUrl(url),
                 capturedAt = System.currentTimeMillis(),
+                played = playing,
             )
+            changed = true
         }
-        publishThrottled()
+        if (changed) publishThrottled()
     }
 
     fun onBlobCreated(url: String, pageUrl: String) {
@@ -934,9 +1022,40 @@ class BrowserViewModel(app: Application) : AndroidViewModel(app) {
     fun onBlobEnded(url: String) {
         val keys = blobKeys(url)
         keys.forEach { blobs[it]?.done = true }
+        if (pendingBlobDownloads.remove(url)) {
+            val captures = keys.mapNotNull { blobs[it] }
+            if (captures.isNotEmpty()) {
+                saveBlob(
+                    MediaItem(
+                        url = url,
+                        pageUrl = captures.firstOrNull()?.pageUrl ?: "",
+                        kind = MediaKind.BLOB,
+                        title = "Video stream (selesai)",
+                        isBlob = true,
+                    ),
+                    captures,
+                )
+            }
+        }
         publishMediaThrottled(
             keys.firstNotNullOfOrNull { blobs[it]?.tabId } ?: activeId,
         )
+    }
+
+    /** Gabung track hasil rekaman blob jadi MP4 lalu masukkan ke daftar unduhan. */
+    private fun saveBlob(item: MediaItem, captures: List<BlobCapture>) {
+        blobExecutor.execute {
+            val file = muxBlobFile(captures) ?: return@execute
+            if (isolatedIncognito) {
+                handOffLocalFile(file, item.title)
+            } else {
+                repository.importLocalFile(
+                    file,
+                    "${item.title}_${System.currentTimeMillis()}",
+                    "video/mp4",
+                )
+            }
+        }
     }
 
     fun onPageElements(tabId: Long, classes: String, ids: String) {
@@ -1058,9 +1177,10 @@ class BrowserViewModel(app: Application) : AndroidViewModel(app) {
     private fun mediaSnapshot(tab: Tab): List<MediaItem> = synchronized(tab.media) {
         tab.media.values.map { item ->
             if (item.isBlob) item.copy(size = totalBlobSize(item.url).takeIf { it > 0 } ?: item.size) else item
-        }.sortedByDescending {
-            it.kind == MediaKind.STREAM || it.kind == MediaKind.VIDEO || it.kind == MediaKind.BLOB
-        }
+        }.sortedWith(
+            compareByDescending<MediaItem> { it.played }
+                .thenByDescending { it.kind == MediaKind.STREAM || it.kind == MediaKind.VIDEO || it.kind == MediaKind.BLOB }
+        )
     }
 
     // ---------- Helpers ----------
@@ -1149,7 +1269,15 @@ class BrowserViewModel(app: Application) : AndroidViewModel(app) {
         private val SNIFF_JS = """
 (function(){
   if (window.__downHooked) return; window.__downHooked = true;
-  function send(u, k) { try { DownBridge.mediaFound(u, k, location.href); } catch(e) {} }
+  function send(u, k, playing) { try { DownBridge.mediaFound(u, k, location.href, !!playing); } catch(e) {} }
+  // Popup iklan biasanya dipanggil tanpa interaksi user; popup dari klik user tetap jalan.
+  var origOpen = window.open;
+  window.open = function() {
+    try {
+      if (navigator.userActivation && !navigator.userActivation.isActive) return null;
+    } catch(e) {}
+    return origOpen.apply(window, arguments);
+  };
   function b64(buf) {
     var bytes = new Uint8Array(buf), chunk = 0x8000, out = '';
     for (var i = 0; i < bytes.length; i += chunk) {
@@ -1184,27 +1312,40 @@ class BrowserViewModel(app: Application) : AndroidViewModel(app) {
     try { var u = msUrl.get(this); if (u) DownBridge.blobEnded(u); } catch(e) {}
     return origEnd.apply(this, arguments);
   };
-  function scan() {
+  function scan(force) {
     document.querySelectorAll('video,audio,source').forEach(function(el){
       var u = el.currentSrc || el.src;
-      if (u) send(u, el.tagName === 'AUDIO' ? 'audio' : 'video');
+      var playing = force || el.paused === false;
+      if (u) send(u, el.tagName === 'AUDIO' ? 'audio' : 'video', playing);
     });
   }
-  setInterval(scan, 2000); scan();
+  setInterval(function(){ scan(false); }, 2000); scan(false);
   var origPlay = HTMLMediaElement.prototype.play;
-  HTMLMediaElement.prototype.play = function() { scan(); return origPlay.apply(this, arguments); };
+  HTMLMediaElement.prototype.play = function() { scan(true); return origPlay.apply(this, arguments); };
+  var lastPayload = '';
   function collect() {
     try {
       var cls = {}, ids = {};
       document.querySelectorAll('[class]').forEach(function(el){ el.classList.forEach(function(c){ cls[c] = 1; }); });
       document.querySelectorAll('[id]').forEach(function(el){ ids[el.id] = 1; });
-      DownBridge.pageElements(
-        Object.keys(cls).slice(0, 400).join('\n'),
-        Object.keys(ids).slice(0, 400).join('\n')
-      );
+      var c = Object.keys(cls).slice(0, 400).join('\n');
+      var i = Object.keys(ids).slice(0, 400).join('\n');
+      var payload = c + '|' + i;
+      if (payload === lastPayload) return;
+      lastPayload = payload;
+      DownBridge.pageElements(c, i);
     } catch(e) {}
   }
+  var collectTimer = 0;
+  function scheduleCollect() {
+    if (collectTimer) return;
+    collectTimer = setTimeout(function(){ collectTimer = 0; collect(); }, 1500);
+  }
   setTimeout(collect, 1500); setTimeout(collect, 5000);
+  // Iklan yang muncul belakangan (SPA/infinite scroll) ikut dibersihkan.
+  try {
+    new MutationObserver(scheduleCollect).observe(document.documentElement, { childList: true, subtree: true });
+  } catch(e) {}
 })();
 """
     }
@@ -1214,8 +1355,8 @@ class BrowserViewModel(app: Application) : AndroidViewModel(app) {
 class MediaBridge(private val viewModel: BrowserViewModel, private val tabId: Long) {
 
     @JavascriptInterface
-    fun mediaFound(url: String, kind: String, pageUrl: String) {
-        viewModel.onJsMedia(tabId, url, kind, pageUrl)
+    fun mediaFound(url: String, kind: String, pageUrl: String, playing: Boolean) {
+        viewModel.onJsMedia(tabId, url, kind, pageUrl, playing)
     }
 
     @JavascriptInterface

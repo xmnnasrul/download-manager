@@ -82,7 +82,7 @@ CI di GitHub: setiap push ke `main` membangun debug APK (artifact di tab Actions
 dan tag `v*` memicu workflow release yang membangun release APK lalu mengunggahnya
 ke halaman Releases (`.github/workflows/release.yml`).
 ```bash
-git tag v0.2.1 && git push origin v0.2.1
+git tag v0.2.2 && git push origin v0.2.2
 ```
 
 Untuk signing di CI, isi secret repo `KEYSTORE_BASE64` (keystore di-encode base64),

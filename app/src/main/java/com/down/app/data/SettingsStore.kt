@@ -317,8 +317,6 @@ class SettingsStore private constructor(context: Context) {
             "https://easylist.to/easylist/easylist.txt",
             "https://easylist.to/easylist/easyprivacy.txt",
             "https://raw.githubusercontent.com/ABPindo/indonesianadblockrules/master/subscriptions/abpindo.txt",
-            "https://ublockorigin.github.io/uAssets/filters/filters.txt",
-            "https://ublockorigin.github.io/uAssets/filters/badware.txt",
         )
 
         private const val KEY_ADBLOCK_ENABLED = "adblock_enabled"

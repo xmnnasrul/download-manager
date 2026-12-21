@@ -18,6 +18,7 @@ class FilterListManager private constructor(private val context: Context) {
     private val settings = SettingsStore.get(context)
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val cacheFile = File(context.filesDir, "filters/combined.txt")
+    private val versionFile = File(context.filesDir, "filters/version")
 
     private val _updating = MutableStateFlow(false)
     val updating: StateFlow<Boolean> = _updating.asStateFlow()
@@ -28,10 +29,13 @@ class FilterListManager private constructor(private val context: Context) {
     /** Pakai cache lokal dulu (atau list bawaan), lalu update kalau basi. */
     fun loadCachedAndMaybeUpdate() {
         scope.launch {
-            val text = if (cacheFile.exists()) cacheFile.readText() else bundledRules()
+            // Cache dari daftar sumber versi lama dibuang: rule-nya bisa beda jauh.
+            val cacheVersion = runCatching { versionFile.readText().trim().toInt() }.getOrDefault(0)
+            val cacheValid = cacheFile.exists() && cacheVersion == FILTER_VERSION
+            val text = if (cacheValid) cacheFile.readText() else bundledRules()
             apply(text)
             // Filter list cepat basi, jadi dicek ulang tiap 24 jam.
-            val fresh = cacheFile.exists() &&
+            val fresh = cacheValid &&
                 System.currentTimeMillis() - settings.lastFilterUpdate.value < 24L * 3600 * 1000
             if (!fresh) update(force = true)
         }
@@ -63,6 +67,7 @@ class FilterListManager private constructor(private val context: Context) {
             }
             cacheFile.parentFile?.mkdirs()
             cacheFile.writeText(builder.toString())
+            versionFile.writeText(FILTER_VERSION.toString())
             apply(builder.toString())
             settings.markFilterUpdated(settings.ruleCount.value)
             _status.value = "Filter siap: $fetched/${urls.size} sumber ($fetched sumber)"
@@ -95,6 +100,9 @@ class FilterListManager private constructor(private val context: Context) {
     }
 
     companion object {
+        /** Naikkan kalau daftar sumber filter berubah, biar cache lama dibuang. */
+        private const val FILTER_VERSION = 2
+
         @Volatile
         private var instance: FilterListManager? = null
 

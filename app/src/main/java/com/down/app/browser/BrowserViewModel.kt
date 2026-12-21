@@ -129,6 +129,10 @@ class BrowserViewModel(app: Application) : AndroidViewModel(app) {
 
         /** Host yang user-agent-nya sudah diterapkan di WebView tab ini. */
         var desktopAppliedHost: String? = null
+
+        /** URL halaman asal kalau tab ini dibuka dari popup/target=_blank; null untuk tab biasa. */
+        @Volatile
+        var popupSource: String? = null
     }
 
     private data class BlobCapture(
@@ -731,7 +735,10 @@ class BrowserViewModel(app: Application) : AndroidViewModel(app) {
                 val owner = tabs.values.firstOrNull { it.webView === view }
                 val tab = Tab(nextTabId++, isolatedIncognito || owner?.incognito == true)
                 tabs[tab.id] = tab
-                tab.url = "about:blank"
+                // Sumber iklan popup harus URL halaman asal, bukan about:blank,
+                // biar aturan $third-party/$document tetap kena.
+                tab.popupSource = owner?.url
+                tab.url = owner?.url ?: "about:blank"
                 val newView = createWebView(tab)
                 tab.webView = newView
                 val transport = resultMsg.obj as? WebView.WebViewTransport ?: return false
@@ -808,11 +815,15 @@ class BrowserViewModel(app: Application) : AndroidViewModel(app) {
         val url = request.url.toString()
         val host = request.url.host ?: ""
         val pageUrl = tab.url
+        // Permintaan pertama dari tab popup: pakai URL halaman asal sebagai sumber.
+        val popupStart = request.isForMainFrame && tab.popupSource != null
+        val sourceUrl = if (popupStart) tab.popupSource ?: pageUrl else pageUrl
+        if (popupStart) tab.popupSource = null
 
         if (store.adblockEnabled.value && !store.isWhitelisted(host)) {
             val type = resourceType(request, url)
             val shouldBlock = try {
-                RustCore.nativeCheckAd(url, pageUrl, type)
+                RustCore.nativeCheckAd(url, sourceUrl, type)
             } catch (_: Throwable) {
                 false
             }
@@ -820,6 +831,10 @@ class BrowserViewModel(app: Application) : AndroidViewModel(app) {
                 tab.blocked.incrementAndGet()
                 main.post { store.addBlocked(1) }
                 publishThrottled()
+                if (popupStart) {
+                    // Popup yang isinya iklan langsung ditutup, bukan dibiarkan kosong.
+                    main.post { if (tabs.containsKey(tab.id)) closeTab(tab.id) }
+                }
                 return WebResourceResponse(
                     "text/plain", "utf-8", ByteArrayInputStream(ByteArray(0))
                 )
